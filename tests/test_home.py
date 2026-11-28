@@ -101,3 +101,37 @@ def test_a_power_press_heard_twice_toggles_once():
     press()
     assert len(runner.calls) == 2
     talk_home._power_pressed.clear()
+
+
+def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
+    talk_home._power_pressed.clear()
+    runner = Runner()
+    reply = talk_home.run({"device": "scene", "command": "TV mode"}, runner=runner)
+    assert talk_home.worked(reply)
+    assert reply == "done: scene tv"
+    assert runner.calls == [
+        ["openhome", "lights", "off"],
+        ["openhome", "ir", "lgtv", "power"],
+        ["openhome", "ir", "edifier", "optical"],
+        ["openhome", "backlight", "automatic"],
+    ]
+
+    talk_home._power_pressed.clear()
+    calls: list[list[str]] = []
+
+    def fail_backlight(argv, **kwargs):
+        calls.append(argv)
+        if argv[1] == "backlight":
+            return subprocess.CompletedProcess(
+                argv, 0, '{"intended":{"mode":"automatic"},"command":"failed"}', ""
+            )
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    partial = talk_home.run({"device": "scene", "command": "tv"}, runner=fail_backlight)
+    assert not talk_home.worked(partial)
+    assert "backlight automatic failed" in partial
+    assert len(calls) == 4
+    assert "unknown device or command" in talk_home.run(
+        {"device": "scene", "command": "party"}, runner=Runner()
+    )
+    talk_home._power_pressed.clear()

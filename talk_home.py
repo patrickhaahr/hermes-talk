@@ -31,9 +31,19 @@ DEVICES = {
 }
 _BACKLIGHT_SINGLE = frozenset({"red", "tv", "off", "automatic"})
 _BACKLIGHT_BRIGHTNESS = frozenset({"red", "tv", "color"})
+SCENES: dict[str, tuple[tuple[str, str], ...]] = {
+    "tv": (
+        ("lights", "off"),
+        ("tv", "power"),
+        ("speaker", "optical"),
+        ("backlight", "automatic"),
+    ),
+}
 
 #: What each device takes, for the model: read by the tool here and by GPT-Live's guide.
 COMMANDS = (
+    "scene: tv ('TV mode' / 'tv-tilstand' — lights off, tv power, speaker optical, "
+    "backlight automatic in one call). "
     "lights: on or off. "
     "backlight (TV backlight LEDs): red, tv (TV Sync, follows the screen), off, automatic "
     "(reset to normal/automatic), or 'color <6-digit hex>' (e.g. 'color 0080ff' blue, "
@@ -70,12 +80,12 @@ TOOL: dict = {
     "parameters": {
         "type": "object",
         "properties": {
-            "device": {"type": "string", "enum": sorted(DEVICES)},
+            "device": {"type": "string", "enum": sorted([*DEVICES, "scene"])},
             "command": {
                 "type": "string",
                 "description": (
-                    "on/off for lights; red, tv, off, automatic, or 'color <hex>' for backlight; "
-                    "remote button for tv/speaker."
+                    "tv for scene; on/off for lights; red, tv, off, automatic, or 'color <hex>' "
+                    "for backlight; remote button for tv/speaker."
                 ),
             },
             "brightness": {
@@ -143,9 +153,35 @@ def _backlight_failed(stdout: str) -> bool:
     return isinstance(payload, dict) and payload.get("command") == "failed"
 
 
+def _scene_steps(command: str) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+    name = command.strip().lower()
+    for suffix in (" mode", "-mode", "_mode", " tilstand", "-tilstand"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)].strip()
+    steps = SCENES.get(name)
+    return (name, steps) if steps is not None else None
+
+
 def run(arguments: dict, *, runner=subprocess.run, clock=time.monotonic) -> str:
     device = str(arguments.get("device") or "").strip().lower()
     command = str(arguments.get("command") or "")
+    if device == "scene":
+        matched = _scene_steps(command)
+        if matched is None:
+            return f"home_control: unknown device or command ({device!r} {command!r})."
+        name, steps = matched
+        failures = []
+        for step_device, step_command in steps:
+            result = run(
+                {"device": step_device, "command": step_command},
+                runner=runner,
+                clock=clock,
+            )
+            if not worked(result):
+                failures.append(result)
+        if failures:
+            return "; ".join(failures)
+        return f"{DONE_PREFIX}scene {name}"
     call = argv(device, command, brightness=arguments.get("brightness"))
     if call is None:
         return f"home_control: unknown device or command ({device!r} {command!r})."
