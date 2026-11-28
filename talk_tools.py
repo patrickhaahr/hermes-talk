@@ -18,6 +18,8 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
+import re
 import time
 from pathlib import Path
 
@@ -567,10 +569,172 @@ def _handle_search_vault(arguments: dict) -> str:
     return talk_host.strip_reserved_marker(found)
 
 
+_CACHE_REFRESH_WORDS = frozenset(
+    {"again", "fresh", "recheck", "refresh", "force", "igen", "forfra", "opdater"}
+)
+_CACHE_MUTATING_WORDS = frozenset(
+    {
+        "send",
+        "create",
+        "delete",
+        "remove",
+        "restart",
+        "reboot",
+        "deploy",
+        "push",
+        "commit",
+        "write",
+        "edit",
+        "fix",
+        "install",
+        "update",
+        "kill",
+        "stop",
+        "start",
+        "open",
+        "close",
+        "set",
+        "turn",
+        "play",
+        "buy",
+        "order",
+        "ping",
+        "message",
+        "reply",
+    }
+)
+_CACHE_FILLER_WORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "my",
+        "of",
+        "on",
+        "in",
+        "for",
+        "to",
+        "is",
+        "are",
+        "me",
+        "give",
+        "get",
+        "check",
+        "please",
+        "show",
+        "tell",
+        "what",
+        "whats",
+        "current",
+        "brief",
+        "briefly",
+        "short",
+        "very",
+        "mit",
+        "min",
+        "på",
+        "om",
+        "mig",
+        "giv",
+        "tjek",
+        "hvad",
+        "er",
+        "kort",
+        "meget",
+        "and",
+        "og",
+        "can",
+        "you",
+        "do",
+        "it",
+        "this",
+        "that",
+    }
+)
+_CACHE_WORD_RE = re.compile(r"[a-zæøå0-9]+")
+
+
+def _delegate_cache_s() -> float:
+    raw = (os.environ.get("TALK_DELEGATE_CACHE_S") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 0.0
+
+
+def _cache_tokens(text: str) -> frozenset[str]:
+    return frozenset(_CACHE_WORD_RE.findall(text.lower()))
+
+
+def _format_cache_age(age_s: float) -> str:
+    seconds = max(0, int(age_s))
+    if seconds < 60:
+        return "just now"
+    if seconds < 3_600:
+        minutes = seconds // 60
+        return f"{minutes} minute{'s' if minutes != 1 else ''} ago"
+    hours = seconds // 3_600
+    return f"{hours} hour{'s' if hours != 1 else ''} ago"
+
+
+def _cached_delegate_result(
+    task: str,
+    runs: list[dict],
+    *,
+    max_age_s: float,
+    now: float | None = None,
+) -> str | None:
+    if max_age_s <= 0:
+        return None
+    raw_tokens = _cache_tokens(task)
+    if raw_tokens & (_CACHE_REFRESH_WORDS | _CACHE_MUTATING_WORDS):
+        return None
+    task_tokens = raw_tokens - _CACHE_FILLER_WORDS
+    if not task_tokens:
+        return None
+    clock = time.time() if now is None else now
+    for run in runs:
+        if run.get("status") != "done":
+            continue
+        updated = run.get("updated")
+        if not isinstance(updated, (int, float)):
+            updated = run.get("ts")
+        if not isinstance(updated, (int, float)):
+            continue
+        age_s = clock - updated
+        if age_s < 0 or age_s > max_age_s:
+            continue
+        output = talk_runs.spoken_output(run)
+        if not output:
+            continue
+        label = str(run.get("label") or "")
+        run_tokens = _cache_tokens(label) - _CACHE_FILLER_WORDS
+        if not run_tokens:
+            continue
+        shared = len(task_tokens & run_tokens)
+        if not shared:
+            continue
+        union = len(task_tokens | run_tokens)
+        if task_tokens <= run_tokens or run_tokens <= task_tokens or (shared / union) >= 0.5:
+            return f"CACHED_RESULT ({_format_cache_age(age_s)}): {output}"
+    return None
+
+
 def _handle_delegate_task(arguments: dict) -> str:
     task = str(arguments.get("task") or "").strip()
     if not task:
         return "delegate_task needs a task to hand off."
+    cache_s = _delegate_cache_s()
+    if cache_s > 0:
+        cached = _cached_delegate_result(
+            task,
+            talk_runs.list_runs(limit=25, include_history=True),
+            max_age_s=cache_s,
+        )
+        if cached is not None:
+            return cached
     background = arguments.get("background")
     # The admission declaration (hermes-talk#101) is validated HERE, before
     # any backend is consulted: a malformed declaration must not fall through

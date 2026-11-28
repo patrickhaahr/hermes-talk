@@ -680,3 +680,87 @@ def test_plugin_version_uses_loaded_source_before_stale_editable_metadata(
         (tmp_path / "plugin.yaml").write_text(manifest, encoding="utf-8")
     expected = "4.5.6" if manifest and "4.5.6" in manifest else "1.2.3"
     assert talk_tools.plugin_version() == expected
+
+
+def test_cached_delegate_result_matches_recent_done_run():
+    now = 1_000_000.0
+    runs = [
+        {
+            "runId": 103,
+            "status": "done",
+            "label": "Check status of my homelab.",
+            "output": "All four hosts responded.",
+            "updated": now - 180,
+        },
+        {
+            "runId": 100,
+            "status": "done",
+            "label": "Check what is new in Denmark.",
+            "output": "DR reports a recall.",
+            "updated": now - 600,
+        },
+    ]
+
+    hit = talk_tools._cached_delegate_result(
+        "Give me homelab status", runs, max_age_s=3600, now=now
+    )
+    assert hit == "CACHED_RESULT (3 minutes ago): All four hosts responded."
+    assert (
+        talk_tools._cached_delegate_result(
+            "Check status of my homelab again", runs, max_age_s=3600, now=now
+        )
+        is None
+    )
+    assert (
+        talk_tools._cached_delegate_result(
+            "Restart homelab router", runs, max_age_s=3600, now=now
+        )
+        is None
+    )
+    assert (
+        talk_tools._cached_delegate_result(
+            "Give me homelab status", runs, max_age_s=60, now=now
+        )
+        is None
+    )
+    assert (
+        talk_tools._cached_delegate_result(
+            "Check weather in Aarhus", runs, max_age_s=3600, now=now
+        )
+        is None
+    )
+
+
+def test_delegate_task_uses_recent_cache_only_when_enabled(monkeypatch):
+    now = time.time()
+    recent = [
+        {
+            "runId": 103,
+            "status": "done",
+            "label": "Check status of my homelab.",
+            "output": "All four hosts responded.",
+            "updated": now - 120,
+        }
+    ]
+    monkeypatch.setattr(talk_runs, "list_runs", lambda **kw: recent)
+
+    called = []
+    monkeypatch.setattr(
+        talk_host.host(),
+        "run_agent",
+        lambda task, *a, **kw: called.append(task) or "WORK_STARTED (run 104).",
+    )
+
+    monkeypatch.delenv("TALK_DELEGATE_CACHE_S", raising=False)
+    assert talk_tools.execute_talk_tool(
+        "delegate_task", {"task": "Check homelab status"}
+    ).startswith("WORK_STARTED")
+    assert len(called) == 1
+
+    monkeypatch.setenv("TALK_DELEGATE_CACHE_S", "3600")
+    cached = talk_tools.execute_talk_tool(
+        "delegate_task", {"task": "Check homelab status"}
+    )
+    assert cached.startswith("CACHED_RESULT (")
+    assert "All four hosts responded." in cached
+    assert len(called) == 1
