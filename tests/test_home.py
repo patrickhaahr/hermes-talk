@@ -110,10 +110,10 @@ def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
     assert talk_home.worked(reply)
     assert reply == "done: scene tv"
     assert runner.calls == [
-        ["openhome", "lights", "off"],
         ["openhome", "ir", "lgtv", "power"],
-        ["openhome", "ir", "edifier", "optical"],
+        ["openhome", "lights", "off"],
         ["openhome", "backlight", "automatic"],
+        ["openhome", "ir", "edifier", "optical"],
     ]
 
     talk_home._power_pressed.clear()

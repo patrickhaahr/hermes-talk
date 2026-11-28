@@ -33,10 +33,10 @@ _BACKLIGHT_SINGLE = frozenset({"red", "tv", "off", "automatic"})
 _BACKLIGHT_BRIGHTNESS = frozenset({"red", "tv", "color"})
 SCENES: dict[str, tuple[tuple[str, str], ...]] = {
     "tv": (
-        ("lights", "off"),
         ("tv", "power"),
-        ("speaker", "optical"),
+        ("lights", "off"),
         ("backlight", "automatic"),
+        ("speaker", "optical"),
     ),
 }
 
