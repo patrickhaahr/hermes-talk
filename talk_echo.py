@@ -118,6 +118,16 @@ SILENT_REPLY_RMS = 0.003
 UNCLEAR_SPEECH_S = 1.0
 UNCLEAR_COOLDOWN_S = 6.0
 
+
+def _echo_ratio() -> float:
+    raw = (os.environ.get("TALK_ECHO_RATIO") or "").strip()
+    if not raw:
+        return ECHO_RATIO
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return ECHO_RATIO
+
 CONNECT_TIMEOUT_S = 10.0
 LINK_PROBE_IDLE_S = 15
 LINK_PROBE_EVERY_S = 5
@@ -394,6 +404,7 @@ class EchoAudio:
         *,
         clock: Callable[[], float] = time.monotonic,
         barge_in_level: float = DEFAULT_BARGE_IN_LEVEL,
+        echo_ratio: float | None = None,
         on_speech: Callable[[], None] | None = None,
     ) -> None:
         self._write = write
@@ -408,6 +419,7 @@ class EchoAudio:
         self._may_ask = True
         self._asked_at = float("-inf")
         self._barge_in_level = barge_in_level
+        self._echo_ratio = _echo_ratio() if echo_ratio is None else max(0.0, echo_ratio)
         self._gate = TalkerGate()
         self._levels: dict[bool, list[float]] = {True: [], False: []}
         self._gated = 0
@@ -495,7 +507,7 @@ class EchoAudio:
         while self._echo and self._echo[0][0] < now - ECHO_SPAN_S:
             self._echo.popleft()
         reply = max((level for _, level in self._echo), default=0.0)
-        return max(self._barge_in_level, ECHO_RATIO * reply)
+        return max(self._barge_in_level, self._echo_ratio * reply)
 
     def cut_reply(self) -> None:
         """The wake word was said over the reply: stop it and hear what follows.
@@ -526,7 +538,7 @@ class EchoAudio:
         with self._lock:
             return (
                 f"microphone while the Echo spoke: {summary(self._levels[True])}, "
-                f"{self._gated} gated under {self._barge_in_level} or {ECHO_RATIO}x the reply; "
+                f"{self._gated} gated under {self._barge_in_level} or {self._echo_ratio}x the reply; "
                 f"otherwise: {summary(self._levels[False])}"
             )
 

@@ -323,6 +323,21 @@ def test_echo_as_loud_as_the_operator_is_held_back_by_the_reply_level():
     assert not _heard(audio, leak)
 
 
+def test_talk_echo_ratio_env_allows_normal_barge_in_over_loud_reply(monkeypatch):
+    monkeypatch.setenv("TALK_ECHO_RATIO", "0.2")
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock, barge_in_level=0.02)
+    reply = _pcm([5000, -5000] * 2400)
+    self_echo = _pcm([300, -300] * 501)
+    stop_voice = _pcm([2500, -2500] * 2000)
+    audio.queue_playback(reply, "reply")
+    audio.pace_once()
+
+    assert not _heard(audio, self_echo)
+    assert _heard(audio, stop_voice)
+    assert "0.2x the reply" in audio.level_report()
+
+
 def test_wake_word_during_the_reply_stops_it_and_opens_the_microphone():
     clock, wire = Clock(), []
     audio = EchoAudio(wire.append, clock=clock, barge_in_level=0.02)
