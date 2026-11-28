@@ -12,6 +12,7 @@ rule as ``search_vault``: a tool that cannot run is never offered.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import shutil
 import subprocess
@@ -21,6 +22,7 @@ BINARY = "openhome"
 TIMEOUT_S = 8.0
 MAX_REPEAT = 10
 POWER_REPEAT_S = 6.0
+IR_GAP_S = 0.25
 
 #: Spoken device name → the CLI words before the command.
 DEVICES = {
@@ -31,12 +33,11 @@ DEVICES = {
 }
 _BACKLIGHT_SINGLE = frozenset({"red", "tv", "off", "automatic"})
 _BACKLIGHT_BRIGHTNESS = frozenset({"red", "tv", "color"})
-SCENES: dict[str, tuple[tuple[str, str], ...]] = {
+SCENES: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
     "tv": (
-        ("tv", "power"),
-        ("lights", "off"),
-        ("backlight", "automatic"),
-        ("speaker", "optical"),
+        (("tv", "power"), ("speaker", "optical")),
+        (("lights", "off"),),
+        (("backlight", "automatic"),),
     ),
 }
 
@@ -153,32 +154,57 @@ def _backlight_failed(stdout: str) -> bool:
     return isinstance(payload, dict) and payload.get("command") == "failed"
 
 
-def _scene_steps(command: str) -> tuple[str, tuple[tuple[str, str], ...]] | None:
+def _scene_lanes(command: str) -> tuple[str, tuple[tuple[tuple[str, str], ...], ...]] | None:
     name = command.strip().lower()
     for suffix in (" mode", "-mode", "_mode", " tilstand", "-tilstand"):
         if name.endswith(suffix):
             name = name[: -len(suffix)].strip()
-    steps = SCENES.get(name)
-    return (name, steps) if steps is not None else None
+    lanes = SCENES.get(name)
+    return (name, lanes) if lanes is not None else None
 
 
-def run(arguments: dict, *, runner=subprocess.run, clock=time.monotonic) -> str:
+def _run_scene_lane(
+    steps: tuple[tuple[str, str], ...],
+    *,
+    runner,
+    clock,
+    sleep,
+) -> list[str]:
+    failures: list[str] = []
+    for index, (step_device, step_command) in enumerate(steps):
+        if index > 0 and IR_GAP_S > 0:
+            sleep(IR_GAP_S)
+        result = run(
+            {"device": step_device, "command": step_command},
+            runner=runner,
+            clock=clock,
+            sleep=sleep,
+        )
+        if not worked(result):
+            failures.append(result)
+    return failures
+
+
+def run(
+    arguments: dict,
+    *,
+    runner=subprocess.run,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> str:
     device = str(arguments.get("device") or "").strip().lower()
     command = str(arguments.get("command") or "")
     if device == "scene":
-        matched = _scene_steps(command)
+        matched = _scene_lanes(command)
         if matched is None:
             return f"home_control: unknown device or command ({device!r} {command!r})."
-        name, steps = matched
-        failures = []
-        for step_device, step_command in steps:
-            result = run(
-                {"device": step_device, "command": step_command},
-                runner=runner,
-                clock=clock,
-            )
-            if not worked(result):
-                failures.append(result)
+        name, lanes = matched
+        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
+            futures = [
+                pool.submit(_run_scene_lane, lane, runner=runner, clock=clock, sleep=sleep)
+                for lane in lanes
+            ]
+            failures = [failure for future in futures for failure in future.result()]
         if failures:
             return "; ".join(failures)
         return f"{DONE_PREFIX}scene {name}"

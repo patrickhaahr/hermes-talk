@@ -105,16 +105,22 @@ def test_a_power_press_heard_twice_toggles_once():
 
 def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
     talk_home._power_pressed.clear()
-    runner = Runner()
-    reply = talk_home.run({"device": "scene", "command": "TV mode"}, runner=runner)
+    runner, slept = Runner(), []
+    reply = talk_home.run(
+        {"device": "scene", "command": "TV mode"}, runner=runner, sleep=slept.append
+    )
     assert talk_home.worked(reply)
     assert reply == "done: scene tv"
-    assert runner.calls == [
+    assert sorted(runner.calls) == sorted([
         ["openhome", "ir", "lgtv", "power"],
         ["openhome", "lights", "off"],
         ["openhome", "backlight", "automatic"],
         ["openhome", "ir", "edifier", "optical"],
-    ]
+    ])
+    assert runner.calls.index(["openhome", "ir", "lgtv", "power"]) < runner.calls.index(
+        ["openhome", "ir", "edifier", "optical"]
+    )
+    assert slept == [talk_home.IR_GAP_S]
 
     talk_home._power_pressed.clear()
     calls: list[list[str]] = []
@@ -127,11 +133,13 @@ def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
             )
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    partial = talk_home.run({"device": "scene", "command": "tv"}, runner=fail_backlight)
+    partial = talk_home.run(
+        {"device": "scene", "command": "tv"}, runner=fail_backlight, sleep=lambda _: None
+    )
     assert not talk_home.worked(partial)
     assert "backlight automatic failed" in partial
     assert len(calls) == 4
     assert "unknown device or command" in talk_home.run(
-        {"device": "scene", "command": "party"}, runner=Runner()
+        {"device": "scene", "command": "party"}, runner=Runner(), sleep=lambda _: None
     )
     talk_home._power_pressed.clear()
