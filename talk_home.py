@@ -14,15 +14,18 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import shutil
 import subprocess
 import time
+
+_log = logging.getLogger("talk_echo")
 
 BINARY = "openhome"
 TIMEOUT_S = 8.0
 MAX_REPEAT = 10
 POWER_REPEAT_S = 6.0
-IR_GAP_S = 0.6
+IR_GAP_S = 0.4
 
 #: Spoken device name → the CLI words before the command.
 DEVICES = {
@@ -35,9 +38,8 @@ _BACKLIGHT_SINGLE = frozenset({"red", "tv", "off", "automatic"})
 _BACKLIGHT_BRIGHTNESS = frozenset({"red", "tv", "color"})
 SCENES: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
     "tv": (
-        (("tv", "power"), ("speaker", "optical")),
-        (("lights", "off"),),
-        (("backlight", "automatic"),),
+        (("lights", "off"), ("backlight", "automatic"), ("speaker", "optical")),
+        (("tv", "power"),),
     ),
 }
 
@@ -154,35 +156,13 @@ def _backlight_failed(stdout: str) -> bool:
     return isinstance(payload, dict) and payload.get("command") == "failed"
 
 
-def _scene_lanes(command: str) -> tuple[str, tuple[tuple[tuple[str, str], ...], ...]] | None:
+def _scene_stages(command: str) -> tuple[str, tuple[tuple[tuple[str, str], ...], ...]] | None:
     name = command.strip().lower()
     for suffix in (" mode", "-mode", "_mode", " tilstand", "-tilstand"):
         if name.endswith(suffix):
             name = name[: -len(suffix)].strip()
-    lanes = SCENES.get(name)
-    return (name, lanes) if lanes is not None else None
-
-
-def _run_scene_lane(
-    steps: tuple[tuple[str, str], ...],
-    *,
-    runner,
-    clock,
-    sleep,
-) -> list[str]:
-    failures: list[str] = []
-    for index, (step_device, step_command) in enumerate(steps):
-        if index > 0 and IR_GAP_S > 0:
-            sleep(IR_GAP_S)
-        result = run(
-            {"device": step_device, "command": step_command},
-            runner=runner,
-            clock=clock,
-            sleep=sleep,
-        )
-        if not worked(result):
-            failures.append(result)
-    return failures
+    stages = SCENES.get(name)
+    return (name, stages) if stages is not None else None
 
 
 def run(
@@ -195,16 +175,38 @@ def run(
     device = str(arguments.get("device") or "").strip().lower()
     command = str(arguments.get("command") or "")
     if device == "scene":
-        matched = _scene_lanes(command)
+        matched = _scene_stages(command)
         if matched is None:
             return f"home_control: unknown device or command ({device!r} {command!r})."
-        name, lanes = matched
-        with ThreadPoolExecutor(max_workers=len(lanes)) as pool:
-            futures = [
-                pool.submit(_run_scene_lane, lane, runner=runner, clock=clock, sleep=sleep)
-                for lane in lanes
-            ]
-            failures = [failure for future in futures for failure in future.result()]
+        name, stages = matched
+        failures: list[str] = []
+        for index, stage in enumerate(stages):
+            if index > 0 and IR_GAP_S > 0:
+                sleep(IR_GAP_S)
+            if len(stage) == 1:
+                step_device, step_command = stage[0]
+                results = [
+                    run(
+                        {"device": step_device, "command": step_command},
+                        runner=runner,
+                        clock=clock,
+                        sleep=sleep,
+                    )
+                ]
+            else:
+                with ThreadPoolExecutor(max_workers=len(stage)) as pool:
+                    futures = [
+                        pool.submit(
+                            run,
+                            {"device": step_device, "command": step_command},
+                            runner=runner,
+                            clock=clock,
+                            sleep=sleep,
+                        )
+                        for step_device, step_command in stage
+                    ]
+                    results = [future.result() for future in futures]
+            failures.extend(result for result in results if not worked(result))
         if failures:
             return "; ".join(failures)
         return f"{DONE_PREFIX}scene {name}"
@@ -214,6 +216,7 @@ def run(
     label = " ".join(call[1 + len(DEVICES[device]) :])
     power = device != "backlight" and call[-1] == "power"
     if power and clock() - _power_pressed.get(device, float("-inf")) < POWER_REPEAT_S:
+        _log.info("echo: home %s %s skipped (recent power press)", device, label)
         return f"{DONE_PREFIX}{device} power, already pressed"
     try:
         repeat = (
@@ -224,10 +227,21 @@ def run(
     except (TypeError, ValueError):
         repeat = 1
     for _ in range(repeat):
+        started = clock()
         try:
             done = runner(call, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
         except subprocess.TimeoutExpired:
+            _log.info("echo: home %s %s timeout (%.2fs)", device, label, clock() - started)
             return f"{device} did not answer within {TIMEOUT_S:.0f} seconds; nothing confirmed."
+        elapsed = clock() - started
+        _log.info(
+            "echo: home %s %s rc=%d %.2fs %s",
+            device,
+            label,
+            done.returncode,
+            elapsed,
+            (done.stdout or done.stderr).strip()[:120],
+        )
         if done.returncode != 0:
             reason = (done.stderr or done.stdout).strip().splitlines()
             return (
