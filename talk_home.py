@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -23,6 +24,16 @@ TIMEOUT_S = 8.0
 MAX_REPEAT = 10
 POWER_REPEAT_S = 6.0
 IR_GAP_S = 0.6
+
+
+def _scene_gap_s() -> float:
+    raw = (os.environ.get("TALK_SCENE_GAP_S") or "").strip()
+    if not raw:
+        return IR_GAP_S
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return IR_GAP_S
 
 #: Spoken device name → the CLI words before the command.
 DEVICES = {
@@ -177,9 +188,10 @@ def run(
             return f"home_control: unknown device or command ({device!r} {command!r})."
         name, stages = matched
         failures: list[str] = []
+        gap_s = _scene_gap_s()
         for index, stage in enumerate(stages):
-            if index > 0 and IR_GAP_S > 0:
-                sleep(IR_GAP_S)
+            if index > 0 and gap_s > 0:
+                sleep(gap_s)
             if len(stage) == 1:
                 step_device, step_command = stage[0]
                 results = [
