@@ -22,7 +22,7 @@ BINARY = "openhome"
 TIMEOUT_S = 8.0
 MAX_REPEAT = 10
 POWER_REPEAT_S = 6.0
-IR_GAP_S = 0.25
+IR_GAP_S = 0.6
 
 #: Spoken device name → the CLI words before the command.
 DEVICES = {
