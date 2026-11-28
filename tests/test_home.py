@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 
 import talk_home
 import talk_tools
@@ -103,16 +104,26 @@ def test_a_power_press_heard_twice_toggles_once():
     talk_home._power_pressed.clear()
 
 
-def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
+def test_tv_scene_runs_stage_one_immediately_and_stage_two_after_gap():
     talk_home._power_pressed.clear()
-    runner, slept = Runner(), []
+    calls: list[list[str]] = []
+    slept: list[float] = []
+    done = threading.Event()
+
+    def track(argv, **kwargs):
+        calls.append(argv)
+        if len(calls) == 4:
+            done.set()
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
     reply = talk_home.run(
-        {"device": "scene", "command": "TV mode"}, runner=runner, sleep=slept.append
+        {"device": "scene", "command": "TV mode"}, runner=track, sleep=slept.append
     )
     assert talk_home.worked(reply)
     assert reply == "done: scene tv"
-    assert runner.calls[0] == ["openhome", "ir", "lgtv", "power"]
-    assert sorted(runner.calls[1:]) == sorted([
+    assert done.wait(2.0)
+    assert calls[0] == ["openhome", "ir", "lgtv", "power"]
+    assert sorted(calls[1:]) == sorted([
         ["openhome", "lights", "off"],
         ["openhome", "backlight", "automatic"],
         ["openhome", "ir", "edifier", "optical"],
@@ -120,22 +131,13 @@ def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
     assert slept == [talk_home.IR_GAP_S]
 
     talk_home._power_pressed.clear()
-    calls: list[list[str]] = []
-
-    def fail_backlight(argv, **kwargs):
-        calls.append(argv)
-        if argv[1] == "backlight":
-            return subprocess.CompletedProcess(
-                argv, 0, '{"intended":{"mode":"automatic"},"command":"failed"}', ""
-            )
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    partial = talk_home.run(
-        {"device": "scene", "command": "tv"}, runner=fail_backlight, sleep=lambda _: None
+    failed = talk_home.run(
+        {"device": "scene", "command": "tv"},
+        runner=Runner(returncode=1, stderr="IR offline"),
+        sleep=lambda _: None,
     )
-    assert not talk_home.worked(partial)
-    assert "backlight automatic failed" in partial
-    assert len(calls) == 4
+    assert not talk_home.worked(failed)
+    assert "tv power failed: IR offline" in failed
     assert "unknown device or command" in talk_home.run(
         {"device": "scene", "command": "party"}, runner=Runner(), sleep=lambda _: None
     )

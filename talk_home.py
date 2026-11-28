@@ -17,6 +17,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 BINARY = "openhome"
@@ -173,6 +174,55 @@ def _scene_stages(command: str) -> tuple[str, tuple[tuple[tuple[str, str], ...],
     return (name, stages) if stages is not None else None
 
 
+def _run_stage(
+    stage: tuple[tuple[str, str], ...],
+    *,
+    runner,
+    clock,
+    sleep,
+) -> list[str]:
+    if len(stage) == 1:
+        step_device, step_command = stage[0]
+        results = [
+            run(
+                {"device": step_device, "command": step_command},
+                runner=runner,
+                clock=clock,
+                sleep=sleep,
+            )
+        ]
+    else:
+        with ThreadPoolExecutor(max_workers=len(stage)) as pool:
+            futures = [
+                pool.submit(
+                    run,
+                    {"device": step_device, "command": step_command},
+                    runner=runner,
+                    clock=clock,
+                    sleep=sleep,
+                )
+                for step_device, step_command in stage
+            ]
+            results = [future.result() for future in futures]
+    return [result for result in results if not worked(result)]
+
+
+def _run_remaining_stages(
+    stages: tuple[tuple[tuple[str, str], ...], ...],
+    *,
+    gap_s: float,
+    runner,
+    clock,
+    sleep,
+) -> None:
+    for stage in stages:
+        if gap_s > 0:
+            sleep(gap_s)
+        failures = _run_stage(stage, runner=runner, clock=clock, sleep=sleep)
+        if failures:
+            print(f"talk: echo: home scene follow-up failed: {'; '.join(failures)}", flush=True)
+
+
 def run(
     arguments: dict,
     *,
@@ -187,37 +237,21 @@ def run(
         if matched is None:
             return f"home_control: unknown device or command ({device!r} {command!r})."
         name, stages = matched
-        failures: list[str] = []
-        gap_s = _scene_gap_s()
-        for index, stage in enumerate(stages):
-            if index > 0 and gap_s > 0:
-                sleep(gap_s)
-            if len(stage) == 1:
-                step_device, step_command = stage[0]
-                results = [
-                    run(
-                        {"device": step_device, "command": step_command},
-                        runner=runner,
-                        clock=clock,
-                        sleep=sleep,
-                    )
-                ]
-            else:
-                with ThreadPoolExecutor(max_workers=len(stage)) as pool:
-                    futures = [
-                        pool.submit(
-                            run,
-                            {"device": step_device, "command": step_command},
-                            runner=runner,
-                            clock=clock,
-                            sleep=sleep,
-                        )
-                        for step_device, step_command in stage
-                    ]
-                    results = [future.result() for future in futures]
-            failures.extend(result for result in results if not worked(result))
+        failures = _run_stage(stages[0], runner=runner, clock=clock, sleep=sleep)
         if failures:
             return "; ".join(failures)
+        if len(stages) > 1:
+            threading.Thread(
+                target=_run_remaining_stages,
+                args=(stages[1:],),
+                kwargs={
+                    "gap_s": _scene_gap_s(),
+                    "runner": runner,
+                    "clock": clock,
+                    "sleep": sleep,
+                },
+                daemon=True,
+            ).start()
         return f"{DONE_PREFIX}scene {name}"
     call = argv(device, command, brightness=arguments.get("brightness"))
     if call is None:
