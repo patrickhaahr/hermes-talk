@@ -111,12 +111,12 @@ def test_tv_scene_runs_all_four_steps_and_reports_partial_failure():
     )
     assert talk_home.worked(reply)
     assert reply == "done: scene tv"
-    assert sorted(runner.calls[:3]) == sorted([
+    assert runner.calls[0] == ["openhome", "ir", "lgtv", "power"]
+    assert sorted(runner.calls[1:]) == sorted([
         ["openhome", "lights", "off"],
         ["openhome", "backlight", "automatic"],
         ["openhome", "ir", "edifier", "optical"],
     ])
-    assert runner.calls[3] == ["openhome", "ir", "lgtv", "power"]
     assert slept == [talk_home.IR_GAP_S]
 
     talk_home._power_pressed.clear()

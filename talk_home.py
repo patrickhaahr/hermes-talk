@@ -14,18 +14,15 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
-import logging
 import shutil
 import subprocess
 import time
-
-_log = logging.getLogger("talk_echo")
 
 BINARY = "openhome"
 TIMEOUT_S = 8.0
 MAX_REPEAT = 10
 POWER_REPEAT_S = 6.0
-IR_GAP_S = 0.4
+IR_GAP_S = 0.6
 
 #: Spoken device name → the CLI words before the command.
 DEVICES = {
@@ -38,8 +35,8 @@ _BACKLIGHT_SINGLE = frozenset({"red", "tv", "off", "automatic"})
 _BACKLIGHT_BRIGHTNESS = frozenset({"red", "tv", "color"})
 SCENES: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
     "tv": (
-        (("lights", "off"), ("backlight", "automatic"), ("speaker", "optical")),
         (("tv", "power"),),
+        (("lights", "off"), ("backlight", "automatic"), ("speaker", "optical")),
     ),
 }
 
@@ -216,7 +213,7 @@ def run(
     label = " ".join(call[1 + len(DEVICES[device]) :])
     power = device != "backlight" and call[-1] == "power"
     if power and clock() - _power_pressed.get(device, float("-inf")) < POWER_REPEAT_S:
-        _log.info("echo: home %s %s skipped (recent power press)", device, label)
+        print(f"talk: echo: home {device} {label} skipped (recent power press)", flush=True)
         return f"{DONE_PREFIX}{device} power, already pressed"
     try:
         repeat = (
@@ -231,16 +228,13 @@ def run(
         try:
             done = runner(call, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
         except subprocess.TimeoutExpired:
-            _log.info("echo: home %s %s timeout (%.2fs)", device, label, clock() - started)
+            print(f"talk: echo: home {device} {label} timeout ({clock() - started:.2f}s)", flush=True)
             return f"{device} did not answer within {TIMEOUT_S:.0f} seconds; nothing confirmed."
         elapsed = clock() - started
-        _log.info(
-            "echo: home %s %s rc=%d %.2fs %s",
-            device,
-            label,
-            done.returncode,
-            elapsed,
-            (done.stdout or done.stderr).strip()[:120],
+        summary = (done.stdout or done.stderr).strip().replace("\n", " ")[:120]
+        print(
+            f"talk: echo: home {device} {label} rc={done.returncode} {elapsed:.2f}s {summary}",
+            flush=True,
         )
         if done.returncode != 0:
             reason = (done.stderr or done.stdout).strip().splitlines()
