@@ -509,6 +509,7 @@ def default_talk_tools(*, pausable: bool = False, hangable: bool = False) -> lis
         tools += [talk_echo.END_CALL_TOOL, talk_echo.UNCLEAR_TOOL, talk_echo.GET_TIME_TOOL]
     if talk_home.available():
         tools.insert(1, talk_home.TOOL)
+        tools.insert(2, talk_home.BUS_TOOL)
     try:
         if talk_vault.available():
             tools.insert(1, _TOOL_SEARCH_VAULT)
@@ -1114,6 +1115,7 @@ def scripted_reply(name: str, output: str) -> str | None:
 
 _HANDLERS = {
     "home_control": talk_home.run,
+    "next_bus": talk_home.run_departures,
     "end_call": talk_echo.run_end_call,
     "unclear": talk_echo.run_unclear,
     "get_time": talk_echo.run_get_time,

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone, timedelta
+import json
 import subprocess
 import threading
 
@@ -82,8 +84,10 @@ def test_a_failed_or_silent_press_is_said_and_stops_the_rest():
 def test_advertised_only_where_the_cli_exists(monkeypatch):
     names = lambda: [tool["name"] for tool in talk_tools.default_talk_tools()]  # noqa: E731
     assert "home_control" not in names()
+    assert "next_bus" not in names()
     monkeypatch.setattr(talk_home, "available", lambda: True)
     assert names()[1] == "home_control"
+    assert names()[2] == "next_bus"
 
 
 def test_a_power_press_heard_twice_toggles_once():
@@ -142,3 +146,55 @@ def test_tv_scene_runs_stage_one_immediately_and_stage_two_after_gap():
         {"device": "scene", "command": "party"}, runner=Runner(), sleep=lambda _: None
     )
     talk_home._power_pressed.clear()
+
+
+def test_format_departures_converts_utc_to_local_and_handles_soon_and_later():
+    cet = timezone(timedelta(hours=1))
+    payload = {
+        "state": "available",
+        "board": {
+            "stop": {"id": 1086, "name": "Universitetsparken"},
+            "departures": [
+                {"line": "18", "destination": "Valby St.", "expected_at": "2026-12-15T04:19:00Z"},
+                {"line": "18", "destination": "Valby St.", "expected_at": "2026-12-15T04:41:00Z"},
+                {"line": "18", "destination": "Valby St.", "expected_at": "2026-12-15T05:00:00Z"},
+                {"line": "18", "destination": "Valby St.", "expected_at": "2026-12-15T05:20:00Z"},
+            ],
+        },
+    }
+    later = talk_home.format_departures(payload, now=datetime(2026, 12, 15, 1, 29, tzinfo=cet))
+    assert later == "Bus 18 toward Valby St. from Universitetsparken: 05:19, then 05:41, 06:00."
+
+    soon = talk_home.format_departures(payload, now=datetime(2026, 12, 15, 5, 12, tzinfo=cet))
+    assert soon == (
+        "Bus 18 toward Valby St. from Universitetsparken: "
+        "in 7 min (05:19), then in 29 min (05:41), in 48 min (06:00)."
+    )
+
+    assert "unavailable" in talk_home.format_departures({"state": "stale"})
+    assert "No upcoming" in talk_home.format_departures(
+        {"state": "available", "board": {"stop": {"name": "Universitetsparken"}, "departures": []}}
+    )
+
+
+def test_run_departures_calls_openhome_and_handles_errors():
+    cet = timezone(timedelta(hours=1))
+    sample = json.dumps({
+        "state": "available",
+        "board": {
+            "stop": {"name": "Universitetsparken"},
+            "departures": [
+                {"line": "18", "destination": "Valby St.", "expected_at": "2026-12-15T04:19:00Z"},
+            ],
+        },
+    })
+    runner = Runner(stdout=sample)
+    reply = talk_home.run_departures({}, runner=runner, now=datetime(2026, 12, 15, 1, 29, tzinfo=cet))
+    assert runner.calls == [["openhome", "departures"]]
+    assert reply == "Bus 18 toward Valby St. from Universitetsparken: 05:19."
+
+    fail = Runner(returncode=1, stderr="API 503")
+    assert talk_home.run_departures({}, runner=fail) == "Bus departures failed: API 503"
+
+    hung = Runner(raises=subprocess.TimeoutExpired("openhome", talk_home.TIMEOUT_S))
+    assert "did not answer" in talk_home.run_departures({}, runner=hung)

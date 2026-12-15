@@ -60,6 +60,7 @@ READ_ONLY_TALK_TOOLS = frozenset(
         "end_call",
         "unclear",
         "get_time",
+        "next_bus",
     }
 )
 MUTATING_TALK_TOOLS = frozenset(

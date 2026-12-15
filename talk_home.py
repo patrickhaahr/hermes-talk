@@ -13,6 +13,7 @@ rule as ``search_vault``: a tool that cannot run is never offered.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 import json
 import os
 import shutil
@@ -116,6 +117,18 @@ TOOL: dict = {
         "required": ["device", "command"],
         "additionalProperties": False,
     },
+}
+
+BUS_TOOL: dict = {
+    "type": "function",
+    "name": "next_bus",
+    "description": (
+        "Check upcoming bus departures from the operator's stop right now. "
+        "Call this immediately whenever asked about the next bus or bus times "
+        "(Danish: 'hvornår kommer næste bus', 'næste bus', 'bus'; English: 'when is the next bus'). "
+        "Do not delegate bus questions."
+    ),
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
 }
 
 
@@ -292,3 +305,85 @@ def run(
     if power:
         _power_pressed[device] = clock()
     return f"{DONE_PREFIX}{device} {label}" + (f" x{repeat}" if repeat > 1 else "")
+
+
+def _parse_iso(raw: str | None, tz) -> datetime | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt.astimezone(tz) if dt.tzinfo else dt.replace(tzinfo=tz)
+
+
+def format_departures(payload: dict, *, now: datetime | None = None) -> str:
+    state = payload.get("state")
+    if state != "available":
+        return f"Bus departures unavailable ({state or 'unknown'})."
+    board = payload.get("board") or {}
+    stop = (board.get("stop") or {}).get("name") or "your stop"
+    raw_departures = board.get("departures") or []
+    if not raw_departures:
+        return f"No upcoming bus departures from {stop}."
+    ref = now if now is not None else datetime.now().astimezone()
+    parsed: list[tuple[str, str, datetime]] = []
+    for item in raw_departures:
+        if not isinstance(item, dict):
+            continue
+        dep_dt = _parse_iso(item.get("expected_at") or item.get("planned_at"), ref.tzinfo)
+        if dep_dt is None:
+            continue
+        line = str(item.get("line") or "").strip()
+        dest = str(item.get("destination") or "").strip()
+        parsed.append((line, dest, dep_dt))
+    if not parsed:
+        return f"No upcoming bus departures from {stop}."
+    upcoming = [row for row in parsed if row[2] >= ref - timedelta(seconds=30)] or parsed
+    shown = upcoming[:3]
+
+    def _when(dep_dt: datetime) -> str:
+        hm = dep_dt.strftime("%H:%M")
+        mins = round((dep_dt - ref).total_seconds() / 60)
+        if mins == 0:
+            return f"now ({hm})"
+        if 0 < mins < 60:
+            return f"in {mins} min ({hm})"
+        return hm
+
+    if len({(line, dest) for line, dest, _ in shown}) == 1:
+        line, dest, _ = shown[0]
+        times = [_when(dep_dt) for _, _, dep_dt in shown]
+        head = f"Bus {line} toward {dest} from {stop}: {times[0]}"
+        tail = f", then {', '.join(times[1:])}" if len(times) > 1 else ""
+        return f"{head}{tail}."
+    parts = [f"bus {line} toward {dest} {_when(dep_dt)}" for line, dest, dep_dt in shown]
+    return f"From {stop}: {'; '.join(parts)}."
+
+
+def run_departures(
+    arguments: dict,
+    *,
+    runner=subprocess.run,
+    clock=time.monotonic,
+    now: datetime | None = None,
+) -> str:
+    call = [BINARY, "departures"]
+    started = clock()
+    try:
+        done = runner(call, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+    except subprocess.TimeoutExpired:
+        print(f"talk: echo: home departures timeout ({clock() - started:.2f}s)", flush=True)
+        return f"Bus departures did not answer within {TIMEOUT_S:.0f} seconds."
+    elapsed = clock() - started
+    print(f"talk: echo: home departures rc={done.returncode} {elapsed:.2f}s", flush=True)
+    if done.returncode != 0:
+        reason = (done.stderr or done.stdout).strip().splitlines()
+        return f"Bus departures failed: {reason[-1] if reason else f'exit {done.returncode}'}"
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError:
+        return "Bus departures failed: invalid response."
+    if not isinstance(payload, dict):
+        return "Bus departures failed: invalid response."
+    return format_departures(payload, now=now)
