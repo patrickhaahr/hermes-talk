@@ -1,11 +1,5 @@
 """Home control — the one live action a voice call runs itself, with no agent in between.
 
-Switching a light or pressing a remote button is instant and undone by the
-next command, so it is the case the DAMAGE rule calls reversible. Before this
-existed, "turn off the lights" became a spoken plan, an approval, and a
-background agent run that took 20 to 85 seconds. Here it is one ``openhome``
-CLI call that finishes in well under a second.
-
 The tool is advertised only where the ``openhome`` binary is on PATH, the same
 rule as ``search_vault``: a tool that cannot run is never offered.
 """
@@ -37,8 +31,11 @@ def _scene_gap_s() -> float:
     except ValueError:
         return IR_GAP_S
 
+HOSTS = {"nika", "zaza", "vivi", "lili"}
+
 #: Spoken device name → the CLI words before the command.
 DEVICES = {
+    **{host: ("hosts", host) for host in HOSTS},
     "lights": ("lights",),
     "backlight": ("backlight",),
     "tv": ("ir", "lgtv"),
@@ -55,6 +52,10 @@ SCENES: dict[str, tuple[tuple[tuple[str, str], ...], ...]] = {
 
 #: What each device takes, for the model: read by the tool here and by GPT-Live's guide.
 COMMANDS = (
+    "For an explicit host power request use the named host as device (nika sounds like Nica, "
+    "zaza, vivi, lili). Reboot/restart/genstart = reboot, power off/shut down/sluk = shutdown, "
+    "power on/turn on/tænd = wake (nika and zaza only). Never guess a host or delegate host power. "
+    "Treat a missing target as unclear. "
     "scene: tv ('TV mode' / 'tv-tilstand' — lights off, tv power, speaker optical, "
     "backlight automatic in one call). "
     "lights: on or off. "
@@ -83,7 +84,7 @@ TOOL: dict = {
     "type": "function",
     "name": "home_control",
     "description": (
-        "Switch the operator's lights, set the TV backlight LEDs, or press a button on the "
+        "Control host power, switch the operator's lights, set the TV backlight LEDs, or press a button on the "
         "TV or speaker remote. The operator has pre-approved every call: the moment you are "
         "asked, call this. Do not confirm, do not announce it, and do not delegate it. Say "
         "nothing before it, and stay silent when it succeeds. If it fails, tell the operator "
@@ -98,7 +99,7 @@ TOOL: dict = {
                 "type": "string",
                 "description": (
                     "tv for scene; on/off for lights; red, tv, off, automatic, or 'color <hex>' "
-                    "for backlight; remote button for tv/speaker."
+                    "for backlight; remote button for tv/speaker; reboot, shutdown or wake for hosts."
                 ),
             },
             "brightness": {
@@ -149,6 +150,11 @@ def argv(device: str, command: str, *, brightness: int | None = None) -> list[st
     command = command.strip().lower()
     if prefix is None or not command or command.startswith("-"):
         return None
+    if device in HOSTS:
+        if command in {"reboot", "shutdown"}:
+            return [BINARY, *prefix, command, "--confirm"]
+        if command != "wake" or device not in {"nika", "zaza"}:
+            return None
     if device == "backlight":
         parts = command.split()
         if len(parts) == 1 and parts[0] in _BACKLIGHT_SINGLE:
@@ -269,7 +275,7 @@ def run(
     call = argv(device, command, brightness=arguments.get("brightness"))
     if call is None:
         return f"home_control: unknown device or command ({device!r} {command!r})."
-    label = " ".join(call[1 + len(DEVICES[device]) :])
+    label = " ".join(call[1 + len(DEVICES[device]) :]).removesuffix(" --confirm")
     power = device != "backlight" and call[-1] == "power"
     if power and clock() - _power_pressed.get(device, float("-inf")) < POWER_REPEAT_S:
         print(f"talk: echo: home {device} {label} skipped (recent power press)", flush=True)
@@ -277,7 +283,7 @@ def run(
     try:
         repeat = (
             1
-            if power or device == "backlight"
+            if power or device in HOSTS or device == "backlight"
             else max(1, min(int(arguments.get("repeat") or 1), MAX_REPEAT))
         )
     except (TypeError, ValueError):

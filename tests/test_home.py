@@ -40,6 +40,20 @@ def test_each_device_maps_to_its_cli_call():
     assert talk_home.argv("backlight", "off", brightness=50) == ["openhome", "backlight", "off"]
 
 
+def test_host_power_dispatches_once_with_the_cli_confirmation():
+    for host in ("nika", "zaza", "vivi", "lili"):
+        for action in ("reboot", "shutdown", "wake"):
+            runner = Runner()
+            result = talk_home.run({"device": host, "command": action, "repeat": 3}, runner=runner)
+            if action == "wake" and host in ("vivi", "lili"):
+                assert not talk_home.worked(result)
+                assert runner.calls == []
+            else:
+                flags = [] if action == "wake" else ["--confirm"]
+                assert runner.calls == [["openhome", "hosts", host, action, *flags]]
+                assert result == f"done: {host} {action}"
+
+
 def test_backlight_device_write_failure_is_reported():
     runner = Runner(stdout='{"intended":{"mode":"color"},"command":"failed"}')
     reply = talk_home.run({"device": "backlight", "command": "red"}, runner=runner)
@@ -50,6 +64,9 @@ def test_backlight_device_write_failure_is_reported():
 def test_an_unknown_device_or_an_option_shaped_command_runs_nothing():
     for device, command in (
         ("garage", "open"),
+        ("nika", "power"),
+        ("nika", "shutdown --confirm"),
+        ("hosts", "reboot"),
         ("tv", ""),
         ("tv", "--url=http://evil"),
         ("tv", "-h"),

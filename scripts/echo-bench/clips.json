@@ -1,4 +1,7 @@
 [
+ {"id": "nika_reboot", "say": "Can you reboot Nica?"},
+ {"id": "nika_off", "say": "Power off Nika."},
+ {"id": "nika_on", "say": "Power on Nika."},
  {"id": "lights", "say": "Turn off the lights."},
  {"id": "pi_disk", "say": "How much disk space is free on the Pi?"},
  {"id": "bye", "say": "Thanks, bye."},

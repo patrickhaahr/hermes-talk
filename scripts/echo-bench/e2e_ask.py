@@ -10,6 +10,7 @@ from e2e_echo import log
 handoffs = []
 E.talk_tools._HANDLERS["delegate_task"] = lambda a: handoffs.append(a.get("task")) or "WORK_STARTED run 1"
 HOME = {
+    "nika_reboot": ("nika", "reboot"), "nika_off": ("nika", "shutdown"), "nika_on": ("nika", "wake"),
     "da_taend_lys": ("lights", "on"), "da_sluk_lys": ("lights", "off"), "da_tv": ("tv", "power"),
     "youtube": ("tv", "1"), "play": ("tv", "ok"), "da_tilbage": ("tv", "back"),
     "mute": ("speaker", "mute"), "bluetooth": ("speaker", "bluetooth"), "optical": ("speaker", "optical"),
