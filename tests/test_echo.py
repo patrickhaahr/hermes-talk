@@ -343,6 +343,48 @@ def test_casual_interruptions_pass_but_a_delayed_copy_of_the_reply_does_not(monk
     assert heard((operator + residual).astype("<i2"))
 
 
+def _during_playback(speaker, mic):
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    audio.queue_playback(speaker.tobytes(), "forecast")
+    for offset in range(0, len(mic), 256):
+        audio.pace_once()
+        audio.feed_microphone(mic[offset:offset + 256].tobytes())
+        clock.now += 0.016
+    heard = b"".join(iter(audio.read_input_chunk, None))
+    return heard[talk_echo.GATE_ONSET_FRAMES * talk_echo.GATE_FRAME_BYTES:]
+
+
+def test_a_quiet_syllable_is_preserved_when_the_speaker_overlaps_it(monkeypatch):
+    np = pytest.importorskip("numpy")
+    monkeypatch.delenv("TALK_ECHO_RATIO", raising=False)
+    noise = np.random.default_rng(42).normal(0, 14000, 3072)
+    speaker = np.convolve(noise, np.hanning(13) / 6, "same").astype("<i2")
+    t = np.arange(20 * 1024)
+    voice = np.where((t >= 2048) & (t < 12288), 1200, 0)
+    overlap = slice(6144, 8192)
+    voice[overlap] = 320
+    clean = (voice * np.sin(2 * np.pi * 310 * t / 16000)).astype("<i2")
+    mic = clean.copy()
+    mic[overlap] += (0.15 * speaker[np.arange(2048) * 3 // 2]).astype("<i2")
+    heard = _during_playback(np.pad(speaker, (3072, 24000)), mic)
+    segment = slice(overlap.start * 3 // 2, overlap.stop * 3 // 2)
+    syllable = np.frombuffer(heard, "<i2")[segment] / talk_echo.TALKER_LIFT
+    wanted = np.frombuffer(talk_echo.Upsampler().feed(clean.tobytes()), "<i2")[segment]
+    assert np.linalg.norm(syllable - wanted) < 0.5 * np.linalg.norm(wanted)
+
+
+def test_strong_reflections_cannot_open_the_microphone_on_their_own(monkeypatch):
+    np = pytest.importorskip("numpy")
+    monkeypatch.delenv("TALK_ECHO_RATIO", raising=False)
+    speaker = np.random.default_rng(42).normal(0, 3600, 24000).astype("<i2")
+    index = np.arange(8192)
+    reflection = np.where(index % 1024 < 512, 0, 96)
+    leak = speaker[240 + index * 3 // 2 - reflection] // 2
+    mic = np.pad(leak, (4096, 8192))
+    assert not any(_during_playback(speaker, mic))
+
+
 def test_echo_as_loud_as_the_operator_is_held_back_by_the_reply_level():
     """After the operator talks over it, the canceller can leak the reply at its own level."""
 

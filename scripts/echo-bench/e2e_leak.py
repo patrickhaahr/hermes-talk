@@ -7,7 +7,7 @@ Step 2: another announcement; a wake word ("detection") cuts it, then the operat
 import array, asyncio, importlib.util, os, socket, sys, time
 from pathlib import Path
 os.environ.setdefault("TALK_ECHO_NO_DUMP", "1")
-if len(sys.argv) > 2:
+if __name__ == "__main__" and len(sys.argv) > 2:
     sys.path.insert(0, os.path.expanduser("~/.hermes/plugins/hermes-talk"))
     spec = importlib.util.spec_from_file_location("talk_echo", sys.argv[2])
     mod = importlib.util.module_from_spec(spec); sys.modules["talk_echo"] = mod; spec.loader.exec_module(mod)
@@ -25,9 +25,10 @@ def from24(pcm24: bytes) -> array.array:
     return array.array("h", (a[int(j * 1.5)] for j in range(len(a) * 2 // 3)))
 
 class LeakyEcho(E.Echo):
-    def __init__(self):
-        super().__init__(); self.leak = []          # (due time, 16 kHz samples)
-        self.transcripts = 0
+    def __init__(self, ratio=LEAK_RATIO):
+        super().__init__()
+        self.leak = []
+        self.ratio = ratio
     async def handle(self, reader, writer):
         self.writer = writer
         asyncio.create_task(self.mic())
@@ -46,7 +47,9 @@ class LeakyEcho(E.Echo):
             speech = array.array("h"); speech.frombytes(bytes(self.pending[:E.CHUNK * 2])); del self.pending[:E.CHUNK * 2]
             out = array.array("h", [0] * E.CHUNK)
             for i in range(E.CHUNK):
-                v = (speech[i] if i < len(speech) else 0) + (int(buf[i] * LEAK_RATIO) if i < len(buf) else 0)
+                v = speech[i] if i < len(speech) else 0
+                if i < len(buf):
+                    v += int(buf[i] * self.ratio)
                 out[i] = max(-32768, min(32767, v))
             del buf[:E.CHUNK]
             self.writer.write(encode_event("audio-chunk", {"rate": 16000, "width": 2, "channels": 1}, out.tobytes()))
@@ -75,4 +78,5 @@ async def main():
     await echo.say("bye"); await echo.ended(15)
     surface.cancel(); server.close()
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

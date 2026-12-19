@@ -7,6 +7,7 @@ import re
 import sys
 
 import e2e_echo as bench
+from e2e_leak import LeakyEcho
 
 import talk_cli
 import talk_transcript
@@ -145,11 +146,15 @@ async def main():
         queue.put_nowait(talk_cli.QueuedAnnouncement([], lambda: sessions.put_nowait(queue)))
         return await talk_cli.run_talk_session(return_session_id=session, **kwargs)
 
-    echo = bench.Echo()
+    cases = sys.argv[2:] or CASES
+    if cases[0] == "--overlap":
+        echo = LeakyEcho(ratio=0.15)
+        cases = cases[1:] or ("during_lights", "during_asktomorrow", "during_thanks")
+    else:
+        echo = bench.Echo()
     server = await asyncio.start_server(echo.handle, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     surface = asyncio.create_task(bench.talk_echo.serve("127.0.0.1", port, runner=runner))
-    cases = sys.argv[2:] or CASES
     try:
         for case in cases:
             announcements = await asyncio.wait_for(sessions.get(), 15)
