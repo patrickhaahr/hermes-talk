@@ -304,11 +304,50 @@ def test_while_the_echo_speaks_only_a_voice_louder_than_its_echo_gets_through():
     assert " gated under 0.02 or" in audio.level_report()
 
 
+@pytest.mark.parametrize("reflected", [False, True])
+def test_casual_interruptions_pass_but_a_delayed_copy_of_the_reply_does_not(monkeypatch, reflected):
+    np = pytest.importorskip("numpy")
+    monkeypatch.delenv("TALK_ECHO_RATIO", raising=False)
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    reply_time = np.arange(talk_echo.RATE * 2) / talk_echo.RATE
+    reply = (6000 * np.sin(2 * np.pi * (220 + 100 * reply_time) * reply_time)).astype("<i2")
+    noise = np.random.default_rng(7).standard_normal(9600)
+    if reflected:
+        t = reply_time[:9600]
+        reply[:9600] = 5000 * np.sin(2 * np.pi * (118 + 40 * t) * t) + 1200 * noise
+        leak = reply[:9600] - np.convolve(reply[:9600], np.ones(32) / 32)[:9600]
+        leak[96:] += 0.25 * leak[:-96]
+        leak *= 0.35
+    else:
+        reply[:9600] = 3400 * noise
+        leak = 1.2 * reply[:9600]
+    audio.queue_playback(reply.tobytes(), "weather")
+
+    def heard(samples):
+        for offset in range(0, len(samples), 256):
+            audio.pace_once()
+            audio.feed_microphone(samples[offset:offset + 256].tobytes())
+            clock.now += 0.016
+        return any(b"".join(iter(audio.read_input_chunk, None)))
+
+    room = np.random.default_rng(42).normal(0, 100, 6400).astype("<i2")
+    assert not heard(room)
+    echo = leak[np.arange(6400) * 3 // 2].astype("<i2")
+    assert not heard(echo)
+    assert not heard(room)
+    sample = np.arange(12800)
+    t = sample / 16000
+    operator = 800 * np.sin(2 * np.pi * (550 - 150 * t) * t)
+    residual = 0.05 * reply[19200 + sample * 3 // 2]
+    assert heard((operator + residual).astype("<i2"))
+
+
 def test_echo_as_loud_as_the_operator_is_held_back_by_the_reply_level():
     """After the operator talks over it, the canceller can leak the reply at its own level."""
 
     clock = Clock()
-    audio = EchoAudio(lambda _: None, clock=clock, barge_in_level=0.02)
+    audio = EchoAudio(lambda _: None, clock=clock, barge_in_level=0.02, echo_ratio=2)
     reply = _pcm([3300, -3300] * 2400)  # about -20 dBFS, a normal reply
     leak = _pcm([4000, -4000] * 501)  # the reply coming back, a little louder
     shout = _pcm([12000, -12000] * 2000)
@@ -353,6 +392,22 @@ def test_wake_word_during_the_reply_stops_it_and_opens_the_microphone():
     assert audio.drain_playback()[0] == "reply", "the session still learns what was heard"
     audio.queue_playback(_ms(500), "next")
     assert audio.playback_pending
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_wake_cuts_the_pending_item_and_never_truncates_an_old_answer(queued):
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    audio.queue_playback(_ms(80), "old")
+    audio.pace_once()
+    clock.now += 1
+    if queued:
+        audio.queue_playback(_ms(500), "new")
+    audio.cut_reply()
+    if queued:
+        audio.queue_playback(_ms(500), "new")
+    assert not audio.playback_pending
+    assert audio.drain_playback() == (None, 0)
 
 
 # -- standby, end_call, echo-say ---------------------------------------------------------
@@ -435,9 +490,35 @@ def test_a_standby_session_is_connected_before_the_wake_word_and_takes_the_call(
     assert [e.type for e in received].count("audio-stop") == 1
 
 
-@pytest.mark.parametrize(("wakes", "ends"), [([], True), (["run-pipeline"], True),
-                                             (["detection"], False)])
-def test_a_standby_that_speaks_on_its_own_ends_soon_unless_woken(monkeypatch, wakes, ends):
+@pytest.mark.parametrize(("woken", "heard"), [(False, True), (True, False)])
+def test_only_a_wake_word_call_skips_the_first_sound(monkeypatch, woken, heard):
+    monkeypatch.setenv("TALK_ECHO_RATIO", "0")
+
+    async def session(**kwargs):
+        await asyncio.Event().wait()
+
+    async def go():
+        call = talk_echo._Conversation(lambda _: None, session, 10, lambda *_: None, active=woken)
+        try:
+            await asyncio.sleep(0)
+            call.audio.queue_playback(_pcm([3300, -3300] * 24000), "result")
+            call.audio.pace_once()
+            call.audio.feed_microphone(bytes(25600))
+            return _heard(call.audio, _pcm([1800, 1800, -1800, -1800] * 1280))
+        finally:
+            await call.close()
+
+    assert asyncio.run(go()) is heard
+
+
+@pytest.mark.parametrize(
+    ("wakes", "action", "ends"),
+    [([], None, True), (["run-pipeline"], None, True), (["detection"], None, False),
+     (["run-pipeline"], "get_time", False), (["run-pipeline"], "unclear", True),
+     (["run-pipeline"], "late_transcript", True),
+     (["run-pipeline"], "follow_up", False)],
+)
+def test_a_readout_ends_soon_unless_addressed(monkeypatch, wakes, action, ends):
     monkeypatch.setattr(talk_echo, "UNWOKEN_IDLE_S", 0.3)
     monkeypatch.setattr(talk_echo, "PACE_TICK_S", 0.005)
 
@@ -457,6 +538,16 @@ def test_a_standby_that_speaks_on_its_own_ends_soon_unless_woken(monkeypatch, wa
             if event.type == "audio-start":
                 for wake in wakes:
                     writer.write(encode_event(wake))
+                if action == "follow_up":
+                    talk_echo._calling.operator_said("And what about tomorrow?")
+                elif action == "unclear":
+                    talk_echo._calling.operator_said("Previously on tonight's episode.")
+                    talk_echo.note_action(action)
+                elif action == "late_transcript":
+                    talk_echo.note_action("unclear")
+                    talk_echo._calling.operator_said("Previously on tonight's episode.")
+                elif action:
+                    talk_echo.note_action(action)
             if event.type == "audio-stop":
                 stopped.set()
 
@@ -522,11 +613,16 @@ def test_a_result_landing_after_the_call_restarts_the_standby_to_pick_it_up(monk
 
 
 def test_echo_say_reaches_the_standby_session_as_an_announcement(monkeypatch):
+    monkeypatch.setenv("TALK_ECHO_RATIO", "0")
     got: list = []
+    heard = []
 
     async def session(*, audio, lane, announce_queue=None):
         got.append(await announce_queue.get())  # the call's clock
         got.append(await announce_queue.get())
+        audio.queue_playback(_ms(500), "say")
+        audio.pace_once()
+        heard.append(_heard(audio, _pcm([1800, 1800, -1800, -1800] * 1280)))
         await asyncio.Event().wait()
 
     async def go():
@@ -540,10 +636,7 @@ def test_echo_say_reaches_the_standby_session_as_an_announcement(monkeypatch):
         try:
             await asyncio.sleep(0.2)
             answer = await asyncio.to_thread(talk_echo.send_say, "the  laundry\nis done")
-            for _ in range(100):
-                if got:
-                    break
-                await asyncio.sleep(0.01)
+            await _until(lambda: bool(heard))
         finally:
             surface.cancel()
             await asyncio.gather(surface, return_exceptions=True)
@@ -553,7 +646,11 @@ def test_echo_say_reaches_the_standby_session_as_an_announcement(monkeypatch):
     assert asyncio.run(go()) == "ok"
     assert len(got) == 2
     assert "from the host's clock" in got[0][0].text
-    assert any("the laundry is done" in getattr(c, "text", "") for c in got[1])
+    response, = got[1]
+    assert response.allow_tools is False and response.input == ()
+    assert "verbatim" in response.instructions
+    assert "the laundry is done" in response.instructions
+    assert heard == [True]
 
 
 def test_end_call_waits_for_the_goodbye_then_hangs_up():
@@ -599,7 +696,8 @@ def test_end_call_accepts_garbled_barge_in_right_after_reply(monkeypatch):
     ("heard", "hangs_up"),
     [("Farvel.", True), ("Tovel.", True), ("Forvel farve.", True), ("Thank you, bye-bye.", True),
      ("CV.", False), ("Simba.", False), ("You...", False), ("Alright.", False), ("Hvordan?", False),
-     ("Tænd TV, tilbage.", False)],
+     ("Tænd TV, tilbage.", False), ("Stop music.", False), ("Okay tak, tænd TV.", False),
+     ("Is that all?", False), ("How do you say goodbye?", False)],
 )
 def test_end_call_needs_a_goodbye_the_transcriber_heard_too(monkeypatch, heard, hangs_up):
     audio = EchoAudio(lambda _: None)
@@ -615,13 +713,127 @@ def test_end_call_needs_a_goodbye_the_transcriber_heard_too(monkeypatch, heard, 
     ("heard", "hangs_up"),
     [("Bye-bye.", True), ("Okay, that's it.", True), ("Tak, farvel.", True), ("Stop.", True),
      ("Okay, stop.", True), ("Slut.", True), ("Hold op.", True), ("Okay, tak.", True),
-     ("Stop the music.", False), ("Stop work.", False),
+     ("Thank you.", True), ("Thanks!", True), ("OK, thank you so much.", True),
+     ("No thanks, that's all.", True), ("Tak.", True), ("Tak for det.", True),
+     ("Tusind tak.", True), ("Mange tak for hjælpen!", True), ("Tak skal du have.", True),
+     ("Can you hang up?", True), ("Please stop listening.", True), ("Stop med at lytte.", True),
+     ("Perfect, thank you.", True), ("That's enough, thanks.", True), ("Tak for nu.", True),
+     ("That's all for now.", True), ("Stop talking.", True), ("Stop, stop, stop.", True),
+     ("Nej tak, det var det, farvel.", True), ("Farvel og tak.", True),
+     ("Thanks, turn on lights.", False), ("Tak, sluk lyset.", False),
+     ("Okay tak, tænd TV.", False), ("What does thanks mean?", False),
+     ("Stop the music.", False), ("Stop work.", False), ("Stop playback.", False),
+     ("When should I stop?", False), ("Say goodbye in Danish.", False),
      ("Play.", False), ("How do you say goodbye in Danish?", False)],
 )
 def test_a_plain_goodbye_hangs_up_without_the_model(heard, hangs_up):
-    audio = EchoAudio(lambda _: None)
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
     audio.operator_said(heard)
-    assert (audio._hang_up_at is not None) is hangs_up
+    clock.now += talk_echo.HANG_UP_MIN_S
+    assert audio.hung_up() is hangs_up
+
+
+def test_a_request_that_continues_after_thanks_keeps_the_call_open(monkeypatch):
+    import talk_tools
+
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    monkeypatch.setattr(talk_echo, "_calling", audio)
+    monkeypatch.setitem(talk_tools._HANDLERS, "home_control", lambda a: "done: lights off")
+    audio.operator_said("Thanks.")
+    clock.now += 0.3
+    assert _heard(audio, _pcm([4000, -4000] * 4000))
+    clock.now += 0.3
+    assert not audio.hung_up()
+    audio.operator_said("And turn off the lights.")
+    talk_tools.execute_talk_tool("home_control", {"device": "lights", "command": "off"})
+    clock.now += 3
+    assert not audio.hung_up()
+    audio.operator_said("Tak for det.")
+    clock.now += talk_echo.HANG_UP_MIN_S
+    assert audio.hung_up()
+
+
+def test_thanks_after_a_pause_allows_an_unanswered_question_to_finish(monkeypatch):
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    monkeypatch.setattr(talk_echo, "_calling", audio)
+    audio.operator_said("Hvad er klokken?")
+    clock.now += 1
+    talk_echo.note_action("get_time {}")
+    audio.operator_said("Tak.")
+    assert talk_echo.run_end_call({}) == talk_echo.FINISH_LOOKUP
+    assert talk_echo.run_end_call({}) == talk_echo.HANGING_UP
+    clock.now += talk_echo.HANG_UP_MIN_S
+    assert not audio.hung_up()
+    audio.queue_playback(_ms(100), "time")
+    audio.pace_once()
+    assert not audio.hung_up()
+    clock.now += 1
+    assert audio.hung_up()
+
+
+def test_thanks_during_a_spoken_answer_never_restarts_it(monkeypatch):
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    monkeypatch.setattr(talk_echo, "_calling", audio)
+    audio.operator_said("When is the next bus?")
+    talk_echo.note_action("next_bus {}")
+    audio.queue_playback(_ms(5000), "bus")
+    audio.pace_once()
+    clock.now += 1
+    audio.drain_playback()
+    audio.operator_said("Thanks.")
+    assert talk_echo.run_end_call({}) == talk_echo.HANGING_UP
+    clock.now += talk_echo.HANG_UP_MIN_S
+    assert audio.hung_up()
+
+
+@pytest.mark.parametrize("stop", ["Stop.", "Thanks, stop.", "Stop, thanks.", "Tak, farvel."])
+def test_explicit_stop_does_not_wait_for_an_unanswered_question(stop):
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    audio.operator_said("Hvad er klokken?")
+    clock.now += 1
+    audio.operator_said(stop)
+    clock.now += talk_echo.HANG_UP_MIN_S
+    assert audio.hung_up()
+
+
+@pytest.mark.parametrize("followup", ["transcript", "action"])
+def test_followup_cancels_thanks_even_if_the_transcripts_are_late(monkeypatch, followup):
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    monkeypatch.setattr(talk_echo, "_calling", audio)
+    assert _heard(audio, _pcm([4000, -4000] * 4000))
+    clock.now += 0.1
+    audio.operator_said("Thank you.")
+    clock.now += 0.2
+    if followup == "transcript":
+        audio.operator_said("One more thing.")
+    else:
+        talk_echo.note_action("home_control {}")
+    clock.now += 6
+    assert not audio.hung_up()
+
+
+def test_a_long_interruption_can_finish_before_a_readout_closes():
+    clock = Clock()
+    audio = EchoAudio(lambda _: None, clock=clock)
+    audio.call_started(talk_echo._CallMode.READOUT)
+    audio.queue_playback(_ms(80), "news")
+    audio.pace_once()
+    clock.now += 2
+    for _ in range(7):
+        assert _heard(audio, _pcm([4000, -4000] * 4000))
+        clock.now += 1
+        assert not audio.idle(10)
+    audio.operator_said("And what will the weather be like in Copenhagen tomorrow?")
+    clock.now += 3
+    assert not audio.idle(10)
+    clock.now += 10
+    assert audio.idle(10)
 
 
 def test_a_goodbye_without_a_transcript_hangs_up(monkeypatch):
@@ -653,30 +865,17 @@ def test_the_room_does_not_keep_the_call_open_but_someone_speaking_puts_the_end_
     assert audio.idle(10)
 
 
-def test_sorry_is_asked_once_a_call_and_not_in_one_nobody_woke(monkeypatch):
+def test_unclear_stays_silent_and_does_not_keep_the_call_alive(monkeypatch):
     import talk_tools
 
     clock = Clock()
     audio = EchoAudio(lambda _: None, clock=clock)
     monkeypatch.setattr(talk_echo, "_calling", audio)
-    def say(danish):
-        output = talk_tools.execute_talk_tool("unclear", {"danish": danish})
-        return talk_tools.scripted_reply("unclear", output)
-
-    said = [say(True), say(False)]
-    assert said == ["Sorry?", ""]
-    clock.now += talk_echo.UNCLEAR_COOLDOWN_S
-    for _ in range(100):
-        audio.feed_microphone(_pcm([9000, -9000] * 128))
-        clock.now += 0.016
-    assert say(False) == "Sorry?"
-    assert say(False) == ""
-    audio.allow_question(False)
-    clock.now += talk_echo.UNCLEAR_COOLDOWN_S
-    for _ in range(100):
-        audio.feed_microphone(_pcm([9000, -9000] * 128))
-        clock.now += 0.016
-    assert talk_echo.run_unclear({"danish": False}) == talk_echo.NOT_ASKED
+    for _ in range(2):
+        clock.now += 5
+        output = talk_tools.execute_talk_tool("unclear", {})
+        assert talk_tools.scripted_reply("unclear", output) == ""
+    assert audio.idle(10)
 
 
 def test_silent_reply_audio_does_not_gate_the_microphone():
@@ -829,9 +1028,25 @@ def test_a_knock_does_not_open_the_gate(knock):
 
 def test_a_soft_command_is_heard_in_a_quiet_room_and_the_same_level_of_music_is_not():
     quiet, soft = 0.003, 0.015
-    assert _frames_heard([quiet] * 10 + [soft] * 3 + [quiet] * 12, HASSMIC_PIECE) == list(range(6, 17))
+    heard = _frames_heard([quiet] * 10 + [soft] * 3 + [quiet] * 12, HASSMIC_PIECE)
+    assert heard == list(range(6, 17))
     music = 0.011
     assert _frames_heard([music] * 10 + [soft] * 3 + [music] * 12, HASSMIC_PIECE) == []
+
+
+@pytest.mark.parametrize("word", [
+    [0.0098, 0.0171, 0.0146, 0.0023, 0.0174, 0.0274, 0.0248, 0.0120],
+    [0.0059, 0.0169, 0.0163, 0.0042, 0.0116, 0.0272, 0.0262, 0.0157],
+])
+def test_soft_thanks_after_silence_is_not_used_as_the_room_level(word):
+    heard = _frames_heard([0.0] * 12 + word + [0.0] * 12, HASSMIC_PIECE)
+    assert set(range(13, 19)) <= set(heard)
+    assert not _frames_heard([0.0] * 12 + [0.016] * 12, HASSMIC_PIECE)
+
+
+def test_a_single_quiet_frame_does_not_turn_startup_music_into_a_command():
+    levels = [0.0] * 12 + [0.016] * 3 + [0.003] + [0.016] * 20
+    assert not _frames_heard(levels, HASSMIC_PIECE)
 
 
 @pytest.mark.parametrize("word", [

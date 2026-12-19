@@ -12,6 +12,7 @@ import types
 
 import fixture_data
 import pytest
+from test_fake_provider_session import FakeProviderSession
 
 import talk_audio
 import talk_capabilities
@@ -462,6 +463,37 @@ def test_slow_tool_does_not_block_inbound_barge_in(monkeypatch):
     assert events.index("response.cancel") < events.index("tool_finished")
 
 
+@pytest.mark.parametrize("case", ["wake_word", "speech", "finished"])
+def test_echo_interrupts_the_item_still_on_the_speaker(monkeypatch, tmp_path, case):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setattr(talk_cli.talk_apiserver, "warm_in_background", lambda: None)
+    audio = talk_echo.EchoAudio(lambda _: None, clock=lambda: 100.0)
+    samples = talk_echo.RATE // 10 if case == "finished" else talk_echo.RATE
+    reply = rt.OutputAudio(b"\x00\x01" * samples, item_id="news", response_id="r")
+
+    class Readout(FakeProviderSession):
+        async def __aiter__(self):
+            yield rt.ResponseStarted("r")
+            yield reply
+            audio.pace_once()
+            if case == "wake_word":
+                audio.cut_reply()
+                yield reply
+            yield rt.ResponseFinished("r")
+            yield rt.SpeechStarted()
+
+    session = Readout()
+    result = asyncio.run(
+        talk_cli.run_talk_session(audio=audio, lane="echo", session_factory=lambda _: session)
+    )
+    assert result == 0
+    assert not audio.playback_pending
+    heard_ms = round(talk_echo.PLAYBACK_LEAD_S * 1000)
+    sent = [cmd for batch in session.sent for cmd in batch]
+    assert sent == ([] if case == "finished" else [rt.TruncateOutput("news", heard_ms)])
+
+
 def test_openai_adapter_owns_the_only_socket_writer():
     source = inspect.getsource(talk_cli.run_talk_session)
     start = source.index("async def send_microphone")
@@ -904,6 +936,45 @@ def test_tool_batch_orders_two_outputs_and_continues_once_after_response_done():
     assert sum(m["type"] == "response.create" for m in sent) == 1
 
 
+def _tool_responses(calls):
+    async def scenario():
+        sent: list = []
+        outputs = dict((f"call_{i}", out) for i, (_name, out) in enumerate(calls))
+
+        class Relay:
+            async def handle_tool_call_async(self, event):
+                return [rt.SubmitToolResult(event["call_id"], outputs[event["call_id"]])]
+
+        async def send(batch):
+            sent.extend(batch)
+
+        coordinator = talk_cli.ToolResponseCoordinator(
+            Relay(), send, max_pending=talk_cli.TOOL_SESSION_QUEUE_SIZE, provider_neutral=True
+        )
+        worker = asyncio.create_task(coordinator.run())
+        for i, (name, _out) in enumerate(calls):
+            coordinator.admit({"call_id": f"call_{i}", "name": name})
+        await coordinator.response_done()
+        await asyncio.wait_for(coordinator.join(), 0.5)
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        return sent
+
+    sent = asyncio.run(scenario())
+    assert [c.call_id for c in sent if isinstance(c, rt.SubmitToolResult)] == [
+        f"call_{i}" for i in range(len(calls))
+    ]
+    return [c for c in sent if isinstance(c, rt.StartResponse)]
+
+
+@pytest.mark.parametrize("lookup", [[], [("get_time", "13:45")], [("next_bus", "5 minutes")]])
+def test_finishing_a_lookup_preserves_the_answer_without_repeating_the_tool(lookup):
+    starts = _tool_responses([*lookup, ("end_call", talk_echo.FINISH_LOOKUP)])
+    assert len(starts) == 1 and starts[0].allow_tools is False
+    assert starts[0].instructions == talk_echo.FINISH_LOOKUP
+    assert starts[0].input is None
+
+
 FREE = object()
 
 
@@ -950,34 +1021,7 @@ FREE = object()
 def test_a_tool_batch_gets_its_scripted_reply_or_none(calls, reply):
     """Silence after home commands and a hang-up, 'On it.' after a handoff, else a free reply."""
 
-    async def scenario():
-        sent: list = []
-        outputs = dict((f"call_{i}", out) for i, (_name, out) in enumerate(calls))
-
-        class Relay:
-            async def handle_tool_call_async(self, event):
-                return [rt.SubmitToolResult(event["call_id"], outputs[event["call_id"]])]
-
-        async def send(batch):
-            sent.extend(batch)
-
-        coordinator = talk_cli.ToolResponseCoordinator(
-            Relay(), send, max_pending=talk_cli.TOOL_SESSION_QUEUE_SIZE, provider_neutral=True
-        )
-        worker = asyncio.create_task(coordinator.run())
-        for i, (name, _out) in enumerate(calls):
-            coordinator.admit({"call_id": f"call_{i}", "name": name})
-        await coordinator.response_done()
-        await asyncio.wait_for(coordinator.join(), 0.5)
-        worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
-        return sent
-
-    sent = asyncio.run(scenario())
-    assert [c.call_id for c in sent if isinstance(c, rt.SubmitToolResult)] == [
-        f"call_{i}" for i in range(len(calls))
-    ]
-    starts = [c for c in sent if isinstance(c, rt.StartResponse)]
+    starts = _tool_responses(calls)
     if reply is None:
         assert starts == []
     elif reply is FREE:
@@ -1535,11 +1579,21 @@ def test_pump_retries_an_announcement_that_lost_the_race_for_the_send_lock(monke
     ]
 
 
-def test_pump_deletes_the_announcement_only_after_the_response_that_speaks_it(monkeypatch):
+@pytest.mark.parametrize("announcement", ["result", "context_message"])
+def test_pump_deletes_the_announcement_only_after_the_response_that_speaks_it(
+    monkeypatch, announcement,
+):
     # Live on an Echo, a delete in the same batch as response.create reached the
     # server first: the model answered without the report ("I can't see the disk
     # space") although the run had finished. The delete waits for that response.
     monkeypatch.setattr(talk_cli, "ANNOUNCE_IDLE_POLL_S", 0.01)
+    if announcement == "context_message":
+        monkeypatch.setenv("TALK_VOICE_MODE", "live")
+        commands = talk_echo.say_commands("Cloudy in Copenhagen.")
+    else:
+        commands = talk_cli.run_finished_commands(
+            {"runId": 11, "status": "done", "output": "82 GiB free"}
+        )
 
     async def scenario():
         announce_queue: asyncio.Queue = asyncio.Queue()
@@ -1555,8 +1609,7 @@ def test_pump_deletes_the_announcement_only_after_the_response_that_speaks_it(mo
                 announce_queue, _StubRelay(), None, send_batch, lambda: busy["value"]
             )
         )
-        announce_queue.put_nowait(talk_cli.run_finished_commands(
-            {"runId": 11, "status": "done", "output": "82 GiB free"}))
+        announce_queue.put_nowait(commands)
         await asyncio.sleep(0.05)
         busy["value"] = True  # the response starts
         await asyncio.sleep(0.05)
