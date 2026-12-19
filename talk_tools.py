@@ -458,9 +458,9 @@ _TOOL_DELEGATE_WORDS: dict = {
             "task": {
                 "type": "string",
                 "description": (
-                    "One sentence in English (translate Danish concisely unless the operator "
-                    "explicitly asked for Danish), keeping their meaning. Never add "
-                    "instructions, scope, format or explanations."
+                    "The operator's exact words, including short follow-ups. Translate Danish "
+                    "concisely unless asked for Danish. Hermes knows the conversation. Never "
+                    "rewrite a question as instructions or add context, scope or format."
                 ),
             },
         },
@@ -530,9 +530,12 @@ def execute_talk_tool(name: str, arguments: dict | None) -> str:
     except Exception as exc:  # noqa: BLE001 — the model speaks the failure
         _log.warning("talk tool %s failed: %s: %s", name, type(exc).__name__, exc)
         return f"{name} failed: {type(exc).__name__}: {exc}"
-    if name == "home_control" and not talk_home.worked(output):
-        _log.warning("home_control: %s", output)
-        talk_echo.note_outcome(f"home_control: {output}")
+    if name == "home_control":
+        if talk_home.worked(output):
+            talk_echo.note_outcome(None)
+        else:
+            _log.warning("home_control: %s", output)
+            talk_echo.note_outcome(f"home_control: {output}")
     if name == "delegate_task" and not output.startswith("WORK_STARTED"):
         talk_echo.note_outcome(f"delegate_task: {output}")
     return (output or "(no output)")[:MAX_OUTPUT_CHARS]
@@ -1102,7 +1105,7 @@ _SCRIPTED_REPLIES = {
     "end_call": lambda output: (
         "" if output in (talk_echo.HANGING_UP, talk_echo.NO_GOODBYE) else None
     ),
-    "unclear": lambda output: "" if output == talk_echo.NOT_ASKED else output,
+    "unclear": lambda output: "",
 }
 
 

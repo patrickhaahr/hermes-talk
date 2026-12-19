@@ -50,6 +50,7 @@ try:
         talk_config,
         talk_diagnostics,
         talk_doctor,
+        talk_echo,
         talk_gemini_realtime,
         talk_grok_auth,
         talk_grok_realtime,
@@ -81,6 +82,7 @@ except ImportError:  # pragma: no cover - flat-module fallback (Hermes file-path
     import talk_config
     import talk_diagnostics
     import talk_doctor
+    import talk_echo
     import talk_gemini_realtime
     import talk_grok_auth
     import talk_grok_realtime
@@ -412,6 +414,12 @@ class ToolResponseCoordinator:
         ]
         if not self.provider_neutral or not results or len(results) != len(self._names):
             return None
+        if ("end_call", talk_echo.FINISH_LOOKUP) in results and all(
+            name in {"get_time", "next_bus", "end_call"} for name, _ in results
+        ):
+            return replace(
+                self._continuation, allow_tools=False, instructions=talk_echo.FINISH_LOOKUP
+            )
         lines = [talk_tools.scripted_reply(name, output) for name, output in results]
         if any(line is None for line in lines):
             return None
@@ -1805,6 +1813,7 @@ async def run_talk_session(
     watchers: list[asyncio.Task] = []
     watched: set[int] = set()
     spoken_item: str | None = None
+    echo_playback = lane == talk_echo.LANE
     keyboard_stop: Callable[[], None] | None = None
 
     def on_barge_in() -> None:
@@ -1865,7 +1874,10 @@ async def run_talk_session(
 
     capture = talk_transcript.TranscriptCapture(hermes_home)
     relay = RealtimeRelay(
-        on_audio=audio.queue_playback,
+        on_audio=(
+            (lambda pcm: audio.queue_playback(pcm, relay.last_audio_item_id))
+            if echo_playback else audio.queue_playback
+        ),
         on_caption=on_caption,
         on_transcript_turn=on_transcript_turn,
         on_barge_in=on_barge_in,
@@ -2190,7 +2202,7 @@ async def run_talk_session(
                     outgoing = [*outgoing, *pending]
                     pending.clear()
                 await send_outgoing(outgoing)
-                if relay.last_audio_item_id != spoken_item:
+                if not echo_playback and relay.last_audio_item_id != spoken_item:
                     spoken_item = relay.last_audio_item_id
                     audio.reset_played_ms()
                 if isinstance(event, talk_realtime.ResponseFinished):
@@ -2570,8 +2582,11 @@ def setup_cli(subparser: argparse.ArgumentParser) -> None:
                       help="hassmic's Wyoming port (default 16700)")
     echo.add_argument("--idle", dest="echo_idle", type=float, default=10.0, metavar="SECONDS",
                       help="end a session after this long with nobody speaking (default 10)")
-    echo.add_argument("--barge-in-level", dest="echo_barge_in", type=float, default=0.02,
-                      metavar="RMS", help="mic level that may talk over the Echo (default 0.02)")
+    echo.add_argument(
+        "--barge-in-level", dest="echo_barge_in", type=float,
+        default=talk_echo.DEFAULT_BARGE_IN_LEVEL, metavar="RMS",
+        help="extra mic threshold during replies (default %(default)s)",
+    )
     echo_say = commands.add_parser(
         "echo-say",
         help="Have the running Echo surface say TEXT, then listen for an answer",
@@ -2626,18 +2641,10 @@ def cli_entry(
             raise SystemExit(code)
         return 0
     if command == "echo":
-        try:
-            from . import talk_echo
-        except ImportError:  # pragma: no cover - flat-module fallback
-            import talk_echo
         return talk_echo.cli_entry(
             args.echo_host, args.echo_port, args.echo_idle, args.echo_barge_in
         )
     if command == "echo-say":
-        try:
-            from . import talk_echo
-        except ImportError:  # pragma: no cover - flat-module fallback
-            import talk_echo
         try:
             print(f"talk: echo: {talk_echo.send_say(' '.join(args.echo_text))}")
         except OSError as exc:
