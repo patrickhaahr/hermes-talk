@@ -510,6 +510,8 @@ def default_talk_tools(*, pausable: bool = False, hangable: bool = False) -> lis
     if talk_home.available():
         tools.insert(1, talk_home.TOOL)
         tools.insert(2, talk_home.BUS_TOOL)
+        if hangable:
+            tools.insert(3, talk_home.WEATHER_TOOL)
     try:
         if talk_vault.available():
             tools.insert(1, _TOOL_SEARCH_VAULT)
@@ -1119,6 +1121,7 @@ def scripted_reply(name: str, output: str) -> str | None:
 _HANDLERS = {
     "home_control": talk_home.run,
     "next_bus": talk_home.run_departures,
+    "get_weather": talk_home.run_weather,
     "end_call": talk_echo.run_end_call,
     "unclear": talk_echo.run_unclear,
     "get_time": talk_echo.run_get_time,

@@ -3,24 +3,24 @@ import asyncio
 import logging
 import math
 import os
-import re
 import sys
 
 import e2e_echo as bench
 from e2e_leak import LeakyEcho
 
 import talk_cli
+import talk_home
 import talk_transcript
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 FORECAST = (
-    "The forecast for Copenhagen is cloudy today, with light rain coming from the west "
+    "The forecast at home is cloudy today, with light rain coming from the west "
     "during the afternoon. It will be around eight degrees until sunset. If you are taking "
     "the train to the office in the morning, remember to check the platform before you leave."
 )
 CASES = (
     "during_lights", "during_asktomorrow", "during_thanks", "after_lights",
-    "thanks", "takfordet", "thanks_request", "tvchat", "tvbits",
+    "thanks", "takfordet", "thanks_request", "tvchat", "tvbits", "weather", "weather_missing",
 )
 SPLIT = {
     "split_time": ("da_klokken", 0.9, "thanks"),
@@ -35,6 +35,7 @@ talk_transcript.TranscriptCapture.append_turn = lambda *args: None
 talk_transcript.sweep_transcripts = lambda *args: None
 tasks = []
 lookups = []
+forecasts = []
 unexpected = []
 handlers = bench.talk_tools._HANDLERS
 for name in handlers.keys() - {"home_control", "end_call", "unclear", "delegate_task"}:
@@ -84,13 +85,33 @@ async def interrupt(echo, announcements, case):
 async def check(echo, announcements, case):
     tasks.clear()
     lookups.clear()
+    forecasts.clear()
     unexpected.clear()
     bench.homes.clear()
     before, calls = echo.out_bytes, len(echo.ends)
+    forecast = (
+        talk_home.WEATHER_UNAVAILABLE
+        if case == "weather_missing" else "Today 2 C and rainy. Tomorrow clear with a high of 19 C."
+    )
+    handlers["get_weather"] = lambda args: forecasts.append(args) or forecast
 
     def ended():
         return len(echo.ends) > calls
 
+    if case in {"weather", "weather_missing"}:
+        echo.wake()
+        clips = ("en_today", "asktomorrow") if case == "weather" else ("en_today",)
+        for clip in clips:
+            before = echo.out_bytes
+            await echo.say(clip)
+            await until(lambda before=before: echo.out_bytes > before, 8)
+            await echo.quiet(1)
+        assert forecasts == [{}] and not bench.homes
+        assert len(tasks) == int(case == "weather_missing")
+        assert not unexpected and not lookups and not ended()
+        await echo.say("thanks")
+        await until(ended, 5)
+        return
     if case.startswith(("during_", "after_", "say_")):
         await interrupt(echo, announcements, case)
     elif case in SPLIT:
@@ -120,13 +141,9 @@ async def check(echo, announcements, case):
         assert echo.out_bytes == before and not tasks
         assert bench.homes == [{"device": "tv", "command": "ok"}]
     else:
-        await until(lambda: tasks or bench.homes or ended(), 6)
+        await until(lambda: forecasts or tasks or bench.homes or ended(), 6)
         if case.endswith("_asktomorrow"):
-            assert len(tasks) == 1 and not bench.homes
-            task = re.sub(r"\W+", " ", tasks[0].lower()).strip()
-            assert task in {"what about tomorrow", "and what about tomorrow", "and tomorrow"} or (
-                "tomorrow" in task and ("weather" in task or "forecast" in task)
-            )
+            assert forecasts == [{}] and not tasks and not bench.homes
         else:
             command = "on" if case == "thanks_request" else "off"
             assert bench.homes == [{"device": "lights", "command": command}] and not tasks
@@ -135,6 +152,7 @@ async def check(echo, announcements, case):
         await echo.say("bye")
         await until(ended, 5)
     assert len(lookups) == int(timed)
+    assert len(forecasts) == int(case.endswith("_asktomorrow"))
     assert not unexpected
 
 
@@ -162,7 +180,10 @@ async def main():
             try:
                 await check(echo, announcements, case)
             finally:
-                bench.log(f"{case} home={bench.homes} tasks={tasks} unexpected={unexpected}")
+                bench.log(
+                    f"{case} home={bench.homes} tasks={tasks} "
+                    f"weather={forecasts} unexpected={unexpected}"
+                )
             bench.log(f"PASS {case}")
         bench.log(f"SCORE {len(cases)}/{len(cases)}")
     finally:

@@ -415,7 +415,7 @@ class ToolResponseCoordinator:
         if not self.provider_neutral or not results or len(results) != len(self._names):
             return None
         if ("end_call", talk_echo.FINISH_LOOKUP) in results and all(
-            name in {"get_time", "next_bus", "end_call"} for name, _ in results
+            name == "end_call" or name in talk_echo.LOOKUP_TOOLS for name, _ in results
         ):
             return replace(
                 self._continuation, allow_tools=False, instructions=talk_echo.FINISH_LOOKUP

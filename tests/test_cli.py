@@ -967,7 +967,10 @@ def _tool_responses(calls):
     return [c for c in sent if isinstance(c, rt.StartResponse)]
 
 
-@pytest.mark.parametrize("lookup", [[], [("get_time", "13:45")], [("next_bus", "5 minutes")]])
+@pytest.mark.parametrize(
+    "lookup",
+    [[], [("get_time", "13:45")], [("next_bus", "5 minutes")], [("get_weather", "Overcast")]],
+)
 def test_finishing_a_lookup_preserves_the_answer_without_repeating_the_tool(lookup):
     starts = _tool_responses([*lookup, ("end_call", talk_echo.FINISH_LOOKUP)])
     assert len(starts) == 1 and starts[0].allow_tools is False

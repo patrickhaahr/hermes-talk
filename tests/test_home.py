@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone, timedelta
 import json
 import subprocess
 import threading
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
 
 import talk_home
+import talk_relay
 import talk_tools
 
 
@@ -18,7 +21,10 @@ class Runner:
 
     def __call__(self, argv, **kwargs):
         self.calls.append(argv)
-        assert kwargs["timeout"] == talk_home.TIMEOUT_S
+        if argv == ["openhome", "weather"]:
+            assert 0 < kwargs["timeout"] < talk_relay.TOOL_EXECUTION_WAIT_S
+        else:
+            assert kwargs["timeout"] == talk_home.TIMEOUT_S
         if self.raises:
             raise self.raises
         return subprocess.CompletedProcess(argv, self.returncode, self.stdout, self.stderr)
@@ -99,12 +105,18 @@ def test_a_failed_or_silent_press_is_said_and_stops_the_rest():
 
 
 def test_advertised_only_where_the_cli_exists(monkeypatch):
-    names = lambda: [tool["name"] for tool in talk_tools.default_talk_tools()]  # noqa: E731
-    assert "home_control" not in names()
-    assert "next_bus" not in names()
+    def names(**kwargs):
+        return [tool["name"] for tool in talk_tools.default_talk_tools(**kwargs)]
+
+    monkeypatch.setattr(talk_home, "available", lambda: False)
+    assert {"home_control", "next_bus", "get_weather"}.isdisjoint(names(hangable=True))
     monkeypatch.setattr(talk_home, "available", lambda: True)
-    assert names()[1] == "home_control"
-    assert names()[2] == "next_bus"
+    assert names()[1:3] == ["home_control", "next_bus"]
+    assert "get_weather" not in names()
+    assert "get_weather" in names(hangable=True)
+    assert talk_home.WEATHER_TOOL["parameters"] == {
+        "type": "object", "properties": {}, "additionalProperties": False,
+    }
 
 
 def test_a_power_press_heard_twice_toggles_once():
@@ -206,7 +218,8 @@ def test_run_departures_calls_openhome_and_handles_errors():
         },
     })
     runner = Runner(stdout=sample)
-    reply = talk_home.run_departures({}, runner=runner, now=datetime(2026, 12, 15, 1, 29, tzinfo=cet))
+    now = datetime(2026, 12, 15, 1, 29, tzinfo=cet)
+    reply = talk_home.run_departures({}, runner=runner, now=now)
     assert runner.calls == [["openhome", "departures"]]
     assert reply == "Bus 18 toward Valby St. from Universitetsparken: 05:19."
 
@@ -215,3 +228,85 @@ def test_run_departures_calls_openhome_and_handles_errors():
 
     hung = Runner(raises=subprocess.TimeoutExpired("openhome", talk_home.TIMEOUT_S))
     assert "did not answer" in talk_home.run_departures({}, runner=hung)
+
+
+def test_weather_reads_one_home_forecast_for_today_and_follow_ups():
+    now = datetime(2026, 12, 18, 23, 10, tzinfo=UTC)
+    forecast = {
+        "timezone": "Europe/Copenhagen",
+        "current": {
+            "observed_at": "2026-12-18T23:00:00Z", "weather_code": 61,
+            "temperature_c": 4.2, "feels_like_c": 1.1, "wind_ms": 5.4,
+        },
+        "days": [
+            {
+                "date": (now.date() + timedelta(days=i)).isoformat(),
+                "weather_code": 3, "low_c": -1, "high_c": i, "precipitation_mm": 0, "wind_ms": 6,
+            }
+            for i in range(7)
+        ],
+        "hourly": [
+            {
+                "starts_at": (now.replace(minute=0) + timedelta(hours=i)).isoformat(),
+                "temperature_c": 4.1, "precipitation_probability_percent": 75,
+                "precipitation_mm": 0.3, "wind_ms": 2.2,
+            }
+            for i in range(24)
+        ],
+    }
+    runner = Runner(stdout=json.dumps({"state": "fresh", "forecast": forecast}))
+    reply = talk_home.run_weather({}, runner=runner, now=now)
+    assert runner.calls == [["openhome", "weather"]]
+    assert len(reply) < talk_tools.MAX_OUTPUT_CHARS
+    assert "2026-12-19 00:00+01:00 | light rain | 4.2 | 1.1 | 5.4" in reply
+    assert "2026-12-19 Sat (today) | overcast | -1 | 1 | 0 | 6" in reply
+    assert "2026-12-20 Sun (tomorrow) | overcast | -1 | 2 | 0 | 6" in reply
+    assert "2026-12-24 Thu" in reply
+    assert "2026-12-19 23:00+01:00 | 4.1 | 75 | 0.3 | 2.2" in reply
+
+
+@pytest.mark.parametrize(("day", "first", "second"), [
+    ("2026-03-29", "01:00+01:00", "03:00+02:00"),
+    ("2026-10-25", "02:00+02:00", "02:00+01:00"),
+])
+def test_weather_uses_local_forecast_hours_and_preserves_missing_readings(day, first, second):
+    forecast = {
+        "timezone": "Europe/Copenhagen",
+        "current": None,
+        "days": [{"date": day, "high_c": 3, "low_c": None}],
+        "hourly": [
+            {"starts_at": f"{day}T0{i}:00:00Z", "precipitation_mm": i} for i in (0, 1)
+        ],
+    }
+    reply = talk_home.format_weather({"state": "fresh", "forecast": forecast})
+    assert f"{day} {first} | n/a | n/a | 0 | n/a" in reply
+    assert f"{day} {second} | n/a | n/a | 1 | n/a" in reply
+    assert "n/a | n/a | 3 | n/a | n/a" in reply
+
+
+def test_weather_delegates_on_missing_or_bad_data_without_repeating_errors():
+    day = {"date": "2026-12-19", "weather_code": 0}
+    forecast = {"timezone": "Europe/Copenhagen", "days": [day], "hourly": []}
+    unavailable = talk_home.WEATHER_UNAVAILABLE
+    assert "delegate_task" in unavailable
+    for runner in (
+        Runner(stdout="bad json"),
+        Runner(stdout="[]"),
+        Runner(returncode=1, stderr="private error"),
+        Runner(raises=FileNotFoundError()),
+        Runner(raises=subprocess.TimeoutExpired("openhome", talk_home.WEATHER_TIMEOUT_S)),
+    ):
+        assert talk_home.run_weather({}, runner=runner) == unavailable
+    assert talk_home.run_weather({"location": "Tokyo"}, runner=Runner()) == unavailable
+    for payload in (
+        {"state": "stale", "forecast": forecast},
+        {"state": "unavailable", "reason": "provider-unavailable"},
+        {"state": "fresh"},
+        {"state": "fresh", "forecast": {**forecast, "timezone": "Mars/Olympus"}},
+        {"state": "fresh", "forecast": {**forecast, "days": [{"date": day["date"]}]}},
+        {"state": "fresh", "forecast": {**forecast, "days": [None]}},
+        {"state": "fresh", "forecast": {**forecast, "days": [{**day, "low_c": "hot"}]}},
+        {"state": "fresh", "forecast": {**forecast, "days": [{**day, "wind_ms": -2}]}},
+        {"state": "fresh", "forecast": {**forecast, "hourly": [{"starts_at": "2026-12-19"}]}},
+    ):
+        assert talk_home.format_weather(payload) == unavailable

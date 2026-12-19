@@ -61,6 +61,7 @@ READ_ONLY_TALK_TOOLS = frozenset(
         "unclear",
         "get_time",
         "next_bus",
+        "get_weather",
     }
 )
 MUTATING_TALK_TOOLS = frozenset(

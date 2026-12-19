@@ -797,19 +797,23 @@ def test_a_request_that_continues_after_thanks_keeps_the_call_open(monkeypatch):
     assert audio.hung_up()
 
 
-def test_thanks_after_a_pause_allows_an_unanswered_question_to_finish(monkeypatch):
+@pytest.mark.parametrize(
+    ("question", "tool"),
+    [("Hvad er klokken?", "get_time"), ("How is the weather today?", "get_weather")],
+)
+def test_thanks_after_a_pause_allows_an_unanswered_question_to_finish(monkeypatch, question, tool):
     clock = Clock()
     audio = EchoAudio(lambda _: None, clock=clock)
     monkeypatch.setattr(talk_echo, "_calling", audio)
-    audio.operator_said("Hvad er klokken?")
+    audio.operator_said(question)
     clock.now += 1
-    talk_echo.note_action("get_time {}")
+    talk_echo.note_action(tool + " {}")
     audio.operator_said("Tak.")
     assert talk_echo.run_end_call({}) == talk_echo.FINISH_LOOKUP
     assert talk_echo.run_end_call({}) == talk_echo.HANGING_UP
     clock.now += talk_echo.HANG_UP_MIN_S
     assert not audio.hung_up()
-    audio.queue_playback(_ms(100), "time")
+    audio.queue_playback(_ms(100), "answer")
     audio.pace_once()
     assert not audio.hung_up()
     clock.now += 1

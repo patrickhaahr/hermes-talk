@@ -49,7 +49,11 @@
  {"id": "da_status", "say": "Giv mig status på homelab."},
  {"id": "da_nyheder", "say": "Fortæl mig nyhederne i dag."},
  {"id": "da_cando", "say": "Hvad kan du?"},
+ {"id": "en_today", "say": "What is the weather today?"},
  {"id": "en_weather", "say": "What is the weather tomorrow?"},
+ {"id": "da_weather", "say": "Hvordan bliver vejret i morgen?"},
+ {"id": "en_rain", "say": "Will it rain this afternoon?"},
+ {"id": "en_away", "say": "What is the weather in Tokyo today?"},
  {"id": "da_taend_lys", "say": "Tænd lys."},
  {"id": "da_sluk_lys", "say": "Sluk lys."}
 ]

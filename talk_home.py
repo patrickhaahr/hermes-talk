@@ -6,17 +6,20 @@ rule as ``search_vault``: a tool that cannot run is never offered.
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
 import json
+import math
 import os
 import shutil
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 BINARY = "openhome"
 TIMEOUT_S = 8.0
+WEATHER_TIMEOUT_S = 4.0
 MAX_REPEAT = 10
 POWER_REPEAT_S = 6.0
 IR_GAP_S = 0.6
@@ -68,7 +71,8 @@ COMMANDS = (
     "channel-down, 1. "
     "speaker: power, volume-up, volume-down, mute, bluetooth, optical (the TV's sound). "
     "Danish works the same: 'tænd/sluk lys' or 'lyset' is lights on/off, 'rødt lys' or "
-    "'rød LED'/'rød baggrundsbelysning' is backlight red, 'blåt/grønt/lilla/orange/hvidt/varmt lys' "
+    "'rød LED'/'rød baggrundsbelysning' is backlight red, "
+    "'blåt/grønt/lilla/orange/hvidt/varmt lys' "
     "is backlight 'color <hex>', 'tv sync'/'følg tv'/'normalt lys'/'automatisk lys' is backlight "
     "tv or automatic, 'sluk baggrundslys'/'sluk tv-lys'/'sluk LED' is backlight off, "
     "'tænd/sluk TV' is tv power, 'skru op/ned' is volume-up/down, 'skift højtaler til TV' or "
@@ -84,8 +88,9 @@ TOOL: dict = {
     "type": "function",
     "name": "home_control",
     "description": (
-        "Control host power, switch the operator's lights, set the TV backlight LEDs, or press a button on the "
-        "TV or speaker remote. The operator has pre-approved every call: the moment you are "
+        "Control host power, switch the operator's lights, set the TV backlight LEDs, or press "
+        "a button on the TV or speaker remote. The operator has pre-approved every call: "
+        "the moment you are "
         "asked, call this. Do not confirm, do not announce it, and do not delegate it. Say "
         "nothing before it, and stay silent when it succeeds. If it fails, tell the operator "
         "in one short English sentence. "
@@ -99,7 +104,8 @@ TOOL: dict = {
                 "type": "string",
                 "description": (
                     "tv for scene; on/off for lights; red, tv, off, automatic, or 'color <hex>' "
-                    "for backlight; remote button for tv/speaker; reboot, shutdown or wake for hosts."
+                    "for backlight; remote button for tv/speaker; reboot, shutdown or wake "
+                    "for hosts."
                 ),
             },
             "brightness": {
@@ -126,10 +132,54 @@ BUS_TOOL: dict = {
     "description": (
         "Check upcoming bus departures from the operator's stop right now. "
         "Call this immediately whenever asked about the next bus or bus times "
-        "(Danish: 'hvornår kommer næste bus', 'næste bus', 'bus'; English: 'when is the next bus'). "
+        "(Danish: 'hvornår kommer næste bus', 'næste bus', 'bus'; "
+        "English: 'when is the next bus'). "
         "Do not delegate bus questions."
     ),
     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+WEATHER_TOOL: dict = {
+    "type": "function",
+    "name": "get_weather",
+    "description": (
+        "Silent lookup. Call without saying anything first. Returns home weather now, "
+        "hourly for 24 hours and daily for seven days, including today and tomorrow."
+    ),
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+}
+
+WEATHER_UNAVAILABLE = "Local weather unavailable. Call delegate_task for this request."
+
+_WEATHER_CODES: dict[int, str] = {
+    0: "clear sky",
+    1: "mainly clear",
+    2: "partly cloudy",
+    3: "overcast",
+    45: "fog",
+    48: "freezing fog",
+    51: "light drizzle",
+    53: "drizzle",
+    55: "heavy drizzle",
+    56: "light freezing drizzle",
+    57: "heavy freezing drizzle",
+    61: "light rain",
+    63: "rain",
+    65: "heavy rain",
+    66: "light freezing rain",
+    67: "heavy freezing rain",
+    71: "light snow",
+    73: "snow",
+    75: "heavy snow",
+    77: "snow grains",
+    80: "light rain showers",
+    81: "rain showers",
+    82: "heavy rain showers",
+    85: "snow showers",
+    86: "heavy snow showers",
+    95: "thunderstorm",
+    96: "thunderstorm with hail",
+    99: "thunderstorm with heavy hail",
 }
 
 
@@ -157,13 +207,12 @@ def argv(device: str, command: str, *, brightness: int | None = None) -> list[st
             return None
     if device == "backlight":
         parts = command.split()
-        if len(parts) == 1 and parts[0] in _BACKLIGHT_SINGLE:
-            args = parts
-        elif len(parts) == 2 and parts[0] == "color" and not parts[1].startswith("-"):
-            args = parts
-        else:
+        if not (
+            (len(parts) == 1 and parts[0] in _BACKLIGHT_SINGLE)
+            or (len(parts) == 2 and parts[0] == "color" and not parts[1].startswith("-"))
+        ):
             return None
-        call = [BINARY, *prefix, *args]
+        call = [BINARY, *prefix, *parts]
         if brightness is not None and parts[0] in _BACKLIGHT_BRIGHTNESS:
             try:
                 level = int(brightness)
@@ -293,7 +342,9 @@ def run(
         try:
             done = runner(call, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
         except subprocess.TimeoutExpired:
-            print(f"talk: echo: home {device} {label} timeout ({clock() - started:.2f}s)", flush=True)
+            print(
+                f"talk: echo: home {device} {label} timeout ({clock() - started:.2f}s)", flush=True
+            )
             return f"{device} did not answer within {TIMEOUT_S:.0f} seconds; nothing confirmed."
         elapsed = clock() - started
         summary = (done.stdout or done.stderr).strip().replace("\n", " ")[:120]
@@ -367,6 +418,29 @@ def format_departures(payload: dict, *, now: datetime | None = None) -> str:
     return f"From {stop}: {'; '.join(parts)}."
 
 
+def _read_json(subcommand: str, *, timeout: float, runner, clock) -> dict | str:
+    started = clock()
+    try:
+        done = runner(
+            [BINARY, subcommand], capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except subprocess.TimeoutExpired:
+        print(f"talk: echo: home {subcommand} timeout ({clock() - started:.2f}s)", flush=True)
+        return f"did not answer within {timeout:.0f} seconds."
+    except (OSError, UnicodeError) as exc:
+        return f"failed: {type(exc).__name__}."
+    elapsed = clock() - started
+    print(f"talk: echo: home {subcommand} rc={done.returncode} {elapsed:.2f}s", flush=True)
+    if done.returncode != 0:
+        reason = (done.stderr or done.stdout).strip().splitlines()
+        return f"failed: {reason[-1] if reason else f'exit {done.returncode}'}"
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError:
+        payload = None
+    return payload if isinstance(payload, dict) else "failed: invalid response."
+
+
 def run_departures(
     arguments: dict,
     *,
@@ -374,22 +448,101 @@ def run_departures(
     clock=time.monotonic,
     now: datetime | None = None,
 ) -> str:
-    call = [BINARY, "departures"]
-    started = clock()
+    data = _read_json("departures", timeout=TIMEOUT_S, runner=runner, clock=clock)
+    if isinstance(data, str):
+        return f"Bus departures {data}"
+    return format_departures(data, now=now)
+
+
+def _weather_values(row: dict, *keys: str) -> str:
+    values = []
+    for key in keys:
+        value = row.get(key)
+        if key == "weather_code":
+            if value is not None and type(value) is not int:
+                raise ValueError(key)
+            value = _WEATHER_CODES.get(value)
+        elif value is not None:
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(key)
+            if key in {"wind_ms", "precipitation_mm"} and value < 0:
+                raise ValueError(key)
+            if key == "precipitation_probability_percent" and not 0 <= value <= 100:
+                raise ValueError(key)
+            value = f"{value:g}"
+        values.append(value)
+    return " | ".join(v or "n/a" for v in values) if any(values) else ""
+
+
+def _local_time(stamp: str, zone: ZoneInfo) -> str:
+    instant = datetime.fromisoformat(stamp)
+    if instant.tzinfo is None:
+        raise ValueError(stamp)
+    return instant.astimezone(zone).isoformat(" ", timespec="minutes")
+
+
+def format_weather(payload: dict, *, now: datetime | None = None) -> str:
+    if payload.get("state") != "fresh":
+        return WEATHER_UNAVAILABLE
     try:
-        done = runner(call, capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
-    except subprocess.TimeoutExpired:
-        print(f"talk: echo: home departures timeout ({clock() - started:.2f}s)", flush=True)
-        return f"Bus departures did not answer within {TIMEOUT_S:.0f} seconds."
-    elapsed = clock() - started
-    print(f"talk: echo: home departures rc={done.returncode} {elapsed:.2f}s", flush=True)
-    if done.returncode != 0:
-        reason = (done.stderr or done.stdout).strip().splitlines()
-        return f"Bus departures failed: {reason[-1] if reason else f'exit {done.returncode}'}"
-    try:
-        payload = json.loads(done.stdout)
-    except ValueError:
-        return "Bus departures failed: invalid response."
-    if not isinstance(payload, dict):
-        return "Bus departures failed: invalid response."
-    return format_departures(payload, now=now)
+        forecast = payload["forecast"]
+        zone = ZoneInfo(forecast["timezone"])
+        local = now.astimezone(zone) if now else datetime.now(zone)
+        today = local.date()
+        labels = {today: " (today)", today + timedelta(days=1): " (tomorrow)"}
+        sections = []
+        current = forecast.get("current")
+        if current is not None:
+            observed = _local_time(current["observed_at"], zone)
+            values = _weather_values(
+                current, "weather_code", "temperature_c", "feels_like_c", "wind_ms"
+            )
+            if values:
+                sections.append("Current | conditions | °C | feels like °C | wind m/s")
+                sections.append(f"{observed} | {values}")
+
+        days = []
+        for row in forecast["days"][:7]:
+            day = date.fromisoformat(row["date"])
+            values = _weather_values(
+                row, "weather_code", "low_c", "high_c", "precipitation_mm", "wind_ms"
+            )
+            if values:
+                days.append(f"{day} {day:%a}{labels.get(day, '')} | {values}")
+        if days:
+            sections.append("Day | conditions | low °C | high °C | precipitation mm | max wind m/s")
+            sections.extend(days)
+
+        hours = []
+        for row in forecast["hourly"][:24]:
+            hour = _local_time(row["starts_at"], zone)
+            values = _weather_values(
+                row, "temperature_c", "precipitation_probability_percent",
+                "precipitation_mm", "wind_ms",
+            )
+            if values:
+                hours.append(f"{hour} | {values}")
+        if hours:
+            sections.append(
+                "Hour starting | °C | precipitation chance % | precipitation mm | wind m/s"
+            )
+            sections.extend(hours)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return WEATHER_UNAVAILABLE
+    if not sections:
+        return WEATHER_UNAVAILABLE
+    header = f"Home weather. Local time {local.isoformat(' ', timespec='minutes')} ({zone})."
+    return "\n".join([header, *sections])
+
+
+def run_weather(
+    arguments: dict,
+    *,
+    runner=subprocess.run,
+    clock=time.monotonic,
+    now: datetime | None = None,
+) -> str:
+    if arguments:
+        return WEATHER_UNAVAILABLE
+    data = _read_json("weather", timeout=WEATHER_TIMEOUT_S, runner=runner, clock=clock)
+    return WEATHER_UNAVAILABLE if isinstance(data, str) else format_weather(data, now=now)

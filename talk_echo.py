@@ -1019,6 +1019,7 @@ GET_TIME_TOOL: dict = {
     ),
     "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
 }
+LOOKUP_TOOLS = frozenset({"get_time", "next_bus", "get_weather"})
 
 
 def run_get_time(arguments: dict) -> str:
@@ -1038,7 +1039,7 @@ def note_action(what: str) -> None:
             _calling.expect_reply(_Reply.SILENT)
         elif name != END_CALL_TOOL["name"]:
             _calling.mark_activity()
-            if name in {"get_time", "next_bus"}:
+            if name in LOOKUP_TOOLS:
                 _calling.expect_reply(_Reply.LOOKUP)
 
 
@@ -1053,7 +1054,7 @@ def note_outcome(what: str | None) -> None:
 HANGING_UP = "Hanging up after the operator's goodbye."
 NO_GOODBYE = "The operator said no goodbye, so the call stays open."
 FINISH_LOOKUP = (
-    "The previous time or bus lookup was interrupted before the operator heard it. "
+    "The previous lookup was interrupted before the operator heard it. "
     "Say only the short answer from that result now, without acknowledging thanks."
 )
 

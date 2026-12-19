@@ -9,6 +9,7 @@ import time
 import pytest
 
 import talk_capabilities
+import talk_home
 import talk_host
 import talk_operator_auth
 import talk_runs
@@ -130,16 +131,17 @@ def test_every_advertised_tool_has_a_handler(monkeypatch):
         assert tool["parameters"]["type"] == "object"
 
 
-def test_no_handler_is_orphaned():
+def test_no_handler_is_orphaned(monkeypatch):
     """The other direction: a handler with no schema is dead code the model
     can never reach."""
 
-    advertised = {tool["name"] for tool in talk_tools.default_talk_tools()}
-    advertised.add("search_vault")  # conditional, absent when unservable
-    advertised.add("pause_voice_input")  # conditional, absent without a way to resume
-    advertised |= {"home_control", "next_bus"}  # conditional, absent without the openhome CLI
-    # conditional, only where the surface can hang up
-    advertised |= {"end_call", "unclear", "get_time"}
+    monkeypatch.setattr(talk_home, "available", lambda: True)
+    monkeypatch.setattr(talk_vault, "available", lambda: True)
+    advertised = {
+        tool["name"]
+        for hangable in (True, False)
+        for tool in talk_tools.default_talk_tools(pausable=True, hangable=hangable)
+    }
 
     assert set(talk_tools._HANDLERS) == advertised
 
@@ -149,6 +151,7 @@ def test_every_tool_is_explicitly_classified_read_only_or_mutating():
     mutating = talk_operator_auth.MUTATING_TALK_TOOLS
 
     assert read_only.isdisjoint(mutating)
+    assert "get_weather" in read_only
     assert set(talk_tools._HANDLERS) == read_only | mutating
 
 
