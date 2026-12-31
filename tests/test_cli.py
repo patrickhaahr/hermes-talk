@@ -2482,6 +2482,18 @@ def test_a_caller_named_lane_buys_no_summary(monkeypatch, tmp_path):
     assert talk_identity.LANE_LINES["discord"] in seen["instructions"]
 
 
+def test_an_echo_call_never_probes_the_catalog_it_does_not_offer(monkeypatch, tmp_path):
+    """The probe makes some Hermes hosts reload every plugin, this one included."""
+
+    seen = _capture_instructions(monkeypatch, tmp_path)
+    probe = pytest.fail
+    monkeypatch.setattr(talk_capabilities, "warm_in_background", lambda: probe("probed"))
+    monkeypatch.setattr(talk_capabilities, "wait_until_warm", lambda _s: probe("waited"))
+
+    assert asyncio.run(talk_cli.run_talk_session(lane="echo")) == 1
+    assert seen["capabilities"] is None
+
+
 @pytest.mark.parametrize("provider,mode", [("grok", "semantic_vad"), ("gemini", "server_vad")])
 def test_unsupported_endpointing_refuses_before_resolving_credentials(monkeypatch, provider, mode):
     monkeypatch.setenv("TALK_PROVIDER", provider)

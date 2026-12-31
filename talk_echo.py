@@ -41,9 +41,12 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from . import talk_audio, talk_runs
+    from . import talk_audio, talk_config, talk_identity, talk_realtime, talk_runs
 except ImportError:  # pragma: no cover - flat-module fallback (Hermes file-path load)
     import talk_audio
+    import talk_config
+    import talk_identity
+    import talk_realtime
     import talk_runs
 
 _log = logging.getLogger(__name__)
@@ -959,13 +962,12 @@ class _Conversation:
             await asyncio.sleep(0.25)
         failed = False
         if self._session.done():
+            error = None if self._session.cancelled() else self._session.exception()
             failed = (
-                self._session.cancelled()
-                or self._session.exception() is not None
-                or bool(self._session.result())
+                self._session.cancelled() or error is not None or bool(self._session.result())
             )
             if failed:
-                _log.warning("echo: the Talk session ended unsuccessfully")
+                _log.warning("echo: the Talk session ended unsuccessfully", exc_info=error)
         await self.close(failed=failed)
 
     async def close(self, *, failed: bool = False, notify_echo: bool = True) -> None:
@@ -1075,11 +1077,6 @@ def in_call() -> bool:
 
 
 def clock_commands() -> list:
-    try:
-        from . import talk_identity, talk_realtime
-    except ImportError:  # pragma: no cover - flat-module fallback
-        import talk_identity
-        import talk_realtime
     return [talk_realtime.AddContext(
         item_id=f"talkclock{uuid.uuid4().hex[:20]}",
         text=f"The call starts now. {talk_identity.current_moment()} "
@@ -1088,11 +1085,6 @@ def clock_commands() -> list:
 
 
 def say_commands(text: str) -> list:
-    try:
-        from . import talk_config, talk_realtime
-    except ImportError:  # pragma: no cover - flat-module fallback
-        import talk_config
-        import talk_realtime
     if talk_config.voice_mode() != "live" and talk_config.talk_provider() == "openai":
         return [talk_realtime.StartResponse(
             allow_tools=False, input=(),
@@ -1126,10 +1118,6 @@ def time_event() -> bytes:
 
 
 def say_socket_path() -> Path:
-    try:
-        from . import talk_config
-    except ImportError:  # pragma: no cover - flat-module fallback
-        import talk_config
     return Path(talk_config.get_hermes_home()) / SAY_SOCKET
 
 
@@ -1267,10 +1255,9 @@ async def serve(
 
     if runner is None:
         try:
-            from . import talk_cli, talk_config, talk_echo_live
+            from . import talk_cli, talk_echo_live
         except ImportError:  # pragma: no cover - flat-module fallback
             import talk_cli
-            import talk_config
             import talk_echo_live
         live = talk_config.voice_mode() == "live"
         runner = (

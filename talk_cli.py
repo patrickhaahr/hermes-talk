@@ -1680,7 +1680,9 @@ async def run_talk_session(
     talk_transcript.sweep_transcripts(hermes_home)
     # Start filling the capability catalog now so the instruction section below
     # reads a warm snapshot instead of an empty one; never blocks, never fatal.
-    talk_capabilities.warm_in_background()
+    offers_capabilities = lane != talk_echo.LANE
+    if offers_capabilities:
+        talk_capabilities.warm_in_background()
 
     try:
         lane_pick = resolve_provider_lane()
@@ -1739,8 +1741,10 @@ async def run_talk_session(
     # session then permanently lacked the section — so the warm gets a
     # bounded head start (TALK_CATALOG_STARTUP_WAIT_S, 0 = never wait). On
     # expiry the session starts exactly as before: section omitted, no stall.
-    catalog_snapshot = talk_capabilities.wait_until_warm(
-        talk_config.catalog_startup_wait_s()
+    catalog_snapshot = (
+        talk_capabilities.wait_until_warm(talk_config.catalog_startup_wait_s())
+        if offers_capabilities
+        else None
     )
     instructions = talk_identity.build_instructions(
         talk_host.host().identity_sections(),
@@ -1748,9 +1752,9 @@ async def run_talk_session(
         host_execution=host_execution_attachment is not None,
         lane=lane,
         host_summary=_host_summary_line() if lane == "cli" else None,
-        capabilities=None
-        if lane == "echo"
-        else talk_capabilities.instruction_section(catalog_snapshot),
+        capabilities=talk_capabilities.instruction_section(catalog_snapshot)
+        if offers_capabilities
+        else None,
     )
 
     # Find out NOW whether the api_server lane is up. The verdict is needed by

@@ -20,6 +20,11 @@ import os
 import re
 from pathlib import Path
 
+try:
+    from . import talk_realtime as rt
+except ImportError:  # pragma: no cover - flat-module fallback
+    import talk_realtime as rt
+
 DEFAULT_TALK_MODEL = "gpt-realtime-2.1"
 DEFAULT_TALK_VOICE = "cedar"
 DEFAULT_AGENT_TIMEOUT_S = 1_800
@@ -427,11 +432,6 @@ def session_key() -> str | None:
 
 def turn_detection(provider: str | None = None):
     """Resolve a supported detector before opening provider or microphone resources."""
-    try:
-        from . import talk_realtime as rt
-    except ImportError:
-        import talk_realtime as rt
-
     provider = provider or talk_provider()
     raw = os.environ.get("TALK_TURN_DETECTION", "provider_native").strip().lower()
     eagerness = os.environ.get("TALK_SEMANTIC_EAGERNESS")
